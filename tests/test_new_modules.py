@@ -1,0 +1,155 @@
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+
+import pytest
+
+from pqshift import claude, cli, config, drafter, languages, plan, ranking, target, triage, workspace
+from pqshift.scanner import Finding, Report, Site
+
+from conftest import RSA_VAULT, reply
+
+
+def test_target_github_url_with_branch_and_subdir(monkeypatch, tmp_path):
+    monkeypatch.setenv("PQSHIFT_HOME", str(tmp_path / "home"))
+    m = target.GITHUB.match("https://github.com/acme/bank/tree/develop/services/payments")
+    assert m.groups() == ("acme", "bank", "develop", "services/payments")
+
+    calls = []
+
+    def fake_git(*args, timeout=60):
+        calls.append(args)
+        if args[0] == "clone":
+            dest = target.Path(args[-1])
+            (dest / ".git").mkdir(parents=True)
+            (dest / "services/payments").mkdir(parents=True)
+        return type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    monkeypatch.setattr(target, "_git", fake_git)
+    proj = target.open_project("https://github.com/acme/bank/tree/develop/services/payments")
+    assert proj.name == "acme/bank@develop"
+    assert proj.source == ("services/payments",)
+    assert "--branch" in calls[0] and "develop" in calls[0]
+
+
+def test_triage_prioritizes_higher_risk_sites_over_alphabetical(tmp_path):
+    sites = []
+    # 125 sites: first 120 are low-urgency scripts in aaa_scripts/, last 5 are high-risk kyc files in zzz_kyc/
+    for i in range(120):
+        p = f"aaa_scripts/tool_{i:03d}.py"
+        (tmp_path / "aaa_scripts").mkdir(exist_ok=True)
+        (tmp_path / p).write_text("# script\n")
+        sites.append(Site(p, [Finding(p, 1, "rsa", "RSA", "signature", "low", "sig", "")], ["RSA"], ["signature"]))
+    (tmp_path / "zzz_kyc").mkdir()
+    for i in range(5):
+        p = f"zzz_kyc/passport_{i}.py"
+        (tmp_path / p).write_text("# passport\n")
+        sites.append(Site(p, [Finding(p, 1, "rsa", "RSA", "kem", "critical", "enc", "")], ["RSA"], ["encryption"]))
+
+    project = config.load(tmp_path)
+    report = Report(sites=sites)
+    seen_paths = []
+
+    def fake_ask(q):
+        for s in sites:
+            if f'path="{s.path}"' in q.prompt:
+                seen_paths.append(s.path)
+        return {"files": []}
+
+    note = triage.describe(project, report, fake_ask)
+    assert "first 120" in note
+    assert all(f"zzz_kyc/passport_{i}.py" in seen_paths for i in range(5))
+
+
+def test_drafter_related_finds_short_stems_and_callers(tmp_path):
+    (tmp_path / "kyc.py").write_text("def verify_id(k): pass\n")
+    (tmp_path / "api.py").write_text("import kyc\ndef handle(): kyc.verify_id(None)\n")
+    (tmp_path / "other.py").write_text("x = 1\n")
+    proj = config.load(tmp_path)
+    related_from_api = [p for p, _ in drafter._related(proj, "api.py", (tmp_path / "api.py").read_text())]
+    related_from_kyc = [p for p, _ in drafter._related(proj, "kyc.py", (tmp_path / "kyc.py").read_text())]
+    assert "kyc.py" in related_from_api
+    assert "api.py" in related_from_kyc
+
+
+def test_plan_writes_markdown_and_escapes_table_cells(tmp_path):
+    proj = config.load(tmp_path, name="test-bank")
+    s = Site("a|b.py", [Finding("a|b.py", 1, "rsa", "RSA", "kem", "high", "Uses <RSA>", "")], ["RSA"], ["encryption"], step="Use ML-KEM")
+    ranked = ranking.rank(proj, [s], year=2026)
+    md = plan.write(proj, ranked, Report(sites=[s], files=10, seconds=1.2))
+    assert "# Post-quantum upgrade plan for test-bank" in md
+    assert "`a\\|b.py`" in md and "&lt;RSA>" in md
+
+
+def test_claude_rate_limit_fallback_and_choose(monkeypatch):
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(body["model"])
+            if body["model"] == "claude-opus-5-6":
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}}).encode())
+                return
+            events = [
+                {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": body["model"], "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": json.dumps(reply("ok"))}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+                {"type": "message_stop"},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for ev in events:
+                self.wfile.write(f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake")
+    monkeypatch.setattr(claude.time, "sleep", lambda s: None)
+    try:
+        out = claude.ask_api(claude.Question("sys", "hi", drafter.SCHEMA, "claude-opus-5-6"))
+        assert out["code"] == "ok"
+        assert calls[-1] == "claude-sonnet-5-6"
+    finally:
+        server.shutdown()
+
+    assert claude.choose("off") == ("no AI", None)
+
+
+def test_cli_rejects_typo_subcommand_and_handles_partial_top_failures(project, capsys, monkeypatch):
+    assert cli.main(["scna"]) == 2
+    assert "Did you mean 'scan'" in capsys.readouterr().err
+    assert cli.main(["draft", str(project.root), "--top", "-1", "--ai", "off"]) == 1
+    assert "--top must be 0 or greater" in capsys.readouterr().err
+
+    # Partial failure during multi-file draft continues and summarizes
+    (project.root / "app/second.py").write_bytes(RSA_VAULT.encode())
+
+    def flaky_ask(q):
+        if "app/second.py" in q.prompt:
+            raise claude.ClaudeError("rate limit")
+        return reply("def broken(:")
+
+    monkeypatch.setattr(claude, "choose", lambda name="auto": ("test", flaky_ask))
+    code = cli.main(["draft", str(project.root), "app/vault.py", "app/second.py"])
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "Finished 2 files: 0 ready, 2 failed or errored." in out
+
+
+def test_workspace_and_languages_helpers(project):
+    ws = workspace.Workspace(str(project.root), ai="off")
+    assert len(ws.ranked) == 1
+    assert "pytest" in ws.test_command("app/vault.py")
+    assert languages.of("Dockerfile") is languages.CONFIG
+    assert languages.of("Pay.kt") is languages.KOTLIN

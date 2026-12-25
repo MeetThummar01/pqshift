@@ -4,7 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from pqshift import drafter, scanner
+from pqshift import claude, drafter, scanner
 
 from conftest import PQC_VAULT, RSA_VAULT, reply
 
@@ -16,11 +16,11 @@ def site_of(project):
 def test_a_failed_check_goes_back_to_claude(project):
     prompts, answers = [], [RSA_VAULT, PQC_VAULT]
 
-    def ask(prompt):
-        prompts.append(prompt)
+    def ask(question):
+        prompts.append(question.prompt)
         return reply(answers[len(prompts) - 1])
 
-    draft = drafter.write_draft(project, site_of(project), RSA_VAULT, ask, "test", "Too many comments")
+    draft = drafter.write_draft(project.with_tests(True), site_of(project), RSA_VAULT, ask, "test", "Too many comments")
     assert draft.passed and draft.attempts == 2 and len(draft.failures) == 1
     assert "Failed check" not in prompts[0] and "rsa.generate_private_key" in prompts[1]
     assert all("Too many comments" in p for p in prompts)
@@ -30,7 +30,7 @@ def test_a_failed_check_goes_back_to_claude(project):
 def test_it_gives_up_after_three_attempts(project):
     calls = []
     draft = drafter.write_draft(
-        project, site_of(project), RSA_VAULT, lambda p: calls.append(p) or reply(RSA_VAULT), "test"
+        project.with_tests(True), site_of(project), RSA_VAULT, lambda q: calls.append(q.prompt) or reply(RSA_VAULT), "test"
     )
     assert not draft.passed and len(calls) == draft.attempts == 3
 
@@ -38,7 +38,7 @@ def test_it_gives_up_after_three_attempts(project):
 def test_it_will_not_draft_when_the_tests_already_fail(project):
     (project.root / "test_vault.py").write_text("def test_no():\n    assert False\n")
     with pytest.raises(drafter.DraftError, match="already fail"):
-        drafter.write_draft(project, site_of(project), RSA_VAULT, lambda p: pytest.fail("asked"), "test")
+        drafter.write_draft(project.with_tests(True), site_of(project), RSA_VAULT, lambda q: pytest.fail("asked"), "test")
 
 
 @pytest.fixture
@@ -80,7 +80,8 @@ def fake_api(monkeypatch):
 
 def test_the_api_request_and_reply(fake_api):
     fake_api |= {"text": json.dumps(reply("x = 1")), "stop": "end_turn"}
-    assert drafter.ask_api("Rewrite this")["code"] == "x = 1"
+    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, drafter.MODEL)
+    assert claude.ask_api(q)["code"] == "x = 1"
     body = fake_api["body"]
     assert body["model"] == "claude-opus-5-6"
     assert body["output_config"]["format"]["schema"] == drafter.SCHEMA
@@ -90,5 +91,6 @@ def test_the_api_request_and_reply(fake_api):
 @pytest.mark.parametrize("text, stop", [("{}", "end_turn"), ("not json", "end_turn"), ("", "refusal"), ("{", "max_tokens")])
 def test_unusable_api_replies_become_clear_errors(fake_api, text, stop):
     fake_api |= {"text": text, "stop": stop}
-    with pytest.raises(drafter.DraftError):
-        drafter.ask_api("Rewrite this")
+    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, drafter.MODEL)
+    with pytest.raises((claude.ClaudeError, drafter.DraftError)):
+        drafter._validate(claude.ask_api(q))

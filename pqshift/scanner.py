@@ -1,15 +1,35 @@
-"""Runs qScan from pqc-tools and groups what it finds into one item per file."""
+"""Finds classical crypto and unprotected connections, and groups them into one item per file.
+
+qScan from pqc-tools does the first pass. rules.py corrects it, codeview.py reads Python more
+closely, and platform.py checks the versions that decide how connections are protected.
+"""
 
 import json
+import os
+import re
 import shutil
 import subprocess
+import time
+import warnings
+from collections import Counter
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pqshift import codeview
+from pqshift import codeview, languages, platform, rules
 from pqshift.config import Project
+from pqshift.target import home
 
-QSCAN = Path(__file__).resolve().parent.parent / "node_modules/@quantakrypto/qscan/dist/cli.js"
+LOCKED = Path(__file__).resolve().parent / "qscan"  # package.json and the lock file that pin qScan
+SKIP_FOLDERS = {
+    ".git", ".hg", ".svn", ".pqshift", "node_modules", "bower_components", "vendor", "Pods", ".venv", "venv", "__pycache__",
+    "dist", "build", "target", "bin", "obj", ".gradle", ".idea", ".next", ".pytest_cache", "coverage",
+}
+MAX_READ = 600_000
+MAX_DRAFT = 120_000
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+ORDER = (rules.KEY, rules.FIX, rules.SETTING, rules.WAIT)
 
 
 class ScanError(Exception):
@@ -37,7 +57,11 @@ class Site:
     algorithms: list[str]
     roles: list[str]
     legacy_only: bool = False
-    draftable: bool = field(default=False)
+    draftable: bool = False
+    action: str = rules.FIX
+    reason: str = ""  # who has to move first, when it isn't this project
+    step: str = ""
+    connection: bool = False
 
     @property
     def harvestable(self) -> bool:
@@ -45,28 +69,68 @@ class Site:
         return bool({codeview.ENCRYPTS, codeview.AGREES} & set(self.roles))
 
 
-CATEGORY_ROLE = {
-    "kem": codeview.ENCRYPTS, "key-exchange": codeview.AGREES, "signature": codeview.SIGNS,
-}
-SEVERITIES = ("critical", "high", "medium", "low", "info")
+@dataclass
+class Report:
+    """Everything one scan learned about a project."""
+
+    sites: list[Site] = field(default_factory=list)  # this project can act on these
+    waiting: list[Site] = field(default_factory=list)  # someone else has to act first
+    leave: list[Site] = field(default_factory=list)  # Claude read these and says they protect nothing
+    done: list[Finding] = field(default_factory=list)  # already post-quantum
+    not_live: list[str] = field(default_factory=list)  # tests, examples and documents with old crypto
+    other: list[Finding] = field(default_factory=list)  # security problems that aren't about quantum
+    libraries: list[Finding] = field(default_factory=list)  # dependencies that contain classical crypto
+    languages: Counter = field(default_factory=Counter)
+    files: int = 0
+    seconds: float = 0.0
+    has_network: bool = False
+    runtimes: dict[str, list] = field(default_factory=dict)
 
 
-def run_qscan(root: Path, source: tuple[str, ...]) -> list[Finding]:
-    """Scan the source folders under root and return qScan's findings, unchanged."""
+def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
+    """Return qScan's entry point, installing the pinned version the first time."""
+    lock = (LOCKED / "package-lock.json").read_bytes()
+    version = json.loads(lock)["packages"]["node_modules/@quantakrypto/qscan"]["version"]
+    folder = home() / f"qscan-{version}"
+    entry = folder / "node_modules/@quantakrypto/qscan/dist/cli.js"
+    if entry.is_file():
+        return entry
+    npm = shutil.which("npm")
+    if not npm:
+        raise ScanError("Node.js 20 or newer is needed. Install it from https://nodejs.org and try again.")
+    progress("Installing the scanner, once")
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copy(LOCKED / name, folder / name)
+    # `npm ci` checks the download against the hashes in the lock file.
+    result = subprocess.run(
+        [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=folder,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+    )
+    if result.returncode or not entry.is_file():
+        raise ScanError(f"Could not install qScan: {result.stderr.strip()[-400:]}")
+    return entry
+
+
+def run_qscan(root: Path, source: tuple[str, ...], progress: Callable[[str], None] = lambda message: None) -> list[Finding]:
+    """Scan folders or single files under root and return qScan's findings, unchanged."""
     node = shutil.which("node")
     if not node:
-        raise ScanError("Node.js 20 or newer is needed to run qScan.")
-    if not QSCAN.exists():
-        raise ScanError(f"qScan is not installed. Run `npm ci` in {QSCAN.parents[4]}.")
+        raise ScanError("Node.js 20 or newer is needed. Install it from https://nodejs.org and try again.")
+    entry = qscan_path(progress)
     findings = []
     for folder in source:
-        if not (root / folder).exists():
+        target = root / folder
+        if not target.exists():
             raise ScanError(f"The source folder {folder} does not exist in {root}.")
         # A project can't switch off its own checks with a qScan config file.
-        result = subprocess.run(
-            [node, str(QSCAN), str(root / folder), "--format", "json", "--no-config-file"],
-            capture_output=True, text=True, encoding="utf-8", timeout=300,
-        )
+        try:
+            result = subprocess.run(
+                [node, str(entry), str(target), "--format", "json", "--no-config-file"],
+                capture_output=True, text=True, encoding="utf-8", timeout=600,
+            )
+        except subprocess.TimeoutExpired:
+            raise ScanError("The scan did not finish within 10 minutes. Try one folder of the project.") from None
         # Exit 1 means "found something". Anything above that is a real failure.
         if result.returncode > 1:
             raise ScanError(f"qScan failed: {result.stderr.strip() or result.returncode}")
@@ -74,56 +138,298 @@ def run_qscan(root: Path, source: tuple[str, ...]) -> list[Finding]:
             report = json.loads(result.stdout)
         except json.JSONDecodeError:
             raise ScanError(f"qScan returned something other than JSON: {result.stderr.strip()}") from None
+        base = Path(folder).parent if target.is_file() else Path(folder)
         for item in report["findings"]:
             location = item["location"]
-            inside = location["file"].replace("\\", "/")
             findings.append(
                 Finding(
-                    file=(Path(folder) / inside).as_posix(),
+                    file=(base / location["file"].replace("\\", "/")).as_posix(),
                     line=location["line"],
                     rule=item["ruleId"],
                     algorithm=item.get("algorithm") or "Unknown",
                     category=item["category"],
                     severity=item["severity"],
-                    message=item["message"],
-                    snippet=location.get("snippet", ""),
+                    message=item["message"].replace(" \u2014 ", ". ").replace("\u2014", ", "),
+                    snippet=location.get("snippet", "").strip(),
                 )
             )
     return findings
 
 
-def scan(project: Project) -> list[Site]:
-    """Return one Site per file that qScan or our own reader found classical crypto in."""
-    by_file: dict[str, list[Finding]] = {}
-    for finding in run_qscan(project.root, project.source):
-        by_file.setdefault(finding.file, []).append(finding)
-
-    python_files = {
-        path.relative_to(project.root).as_posix()
-        for folder in project.source
-        for path in (project.root / folder).rglob("*.py")
-        if "__pycache__" not in path.parts
-    }
-    sites = []
-    for path in sorted(python_files | by_file.keys()):
-        site = _site(project, path, by_file.get(path, []))
-        if site:
-            sites.append(site)
-    return sites
+# Reading the project ourselves
 
 
-def _site(project: Project, path: str, findings: list[Finding]) -> Site | None:
-    algorithms = {f.algorithm for f in findings}
-    roles = {CATEGORY_ROLE[f.category] for f in findings if f.category in CATEGORY_ROLE}
-    if not path.endswith(".py"):
-        return Site(path, _ordered(findings), sorted(algorithms), sorted(roles)) if findings else None
+def _walk(root: Path, source: tuple[str, ...]) -> Iterable[tuple[str, int]]:
+    """Yield (path, size) for files in the source folders and at the top level."""
+    seen = set()
+    for folder in dict.fromkeys((*source, None)):
+        start = root / folder if folder else root
+        if folder is not None and start.is_file() and not start.is_symlink():
+            path = start.relative_to(root).as_posix()
+            if path not in seen:
+                seen.add(path)
+                try:
+                    yield path, start.stat().st_size
+                except OSError:
+                    pass
+            continue
+        for here, folders, names in os.walk(start):
+            folders[:] = [] if folder is None else sorted(f for f in folders if f not in SKIP_FOLDERS)
+            for name in sorted(names):
+                full = Path(here, name)
+                path = full.relative_to(root).as_posix()
+                if path not in seen and not full.is_symlink():
+                    seen.add(path)
+                    try:
+                        yield path, full.stat().st_size
+                    except OSError:
+                        continue
 
-    source = (project.root / path).read_text(encoding="utf-8")
+
+@dataclass
+class _Read:
+    path: str
+    language: str = ""
+    runtimes: list = field(default_factory=list)
+    extra: list[Finding] = field(default_factory=list)
+    pqc: Finding | None = None
+    network: bool = False
+    text: str = ""
+
+
+VERSION_FILE = re.compile(
+    r"(?:^|/)(?:Cargo\.(?:lock|toml)|Gemfile|\.ruby-version|\.python-version|Pipfile|setup\.py|pyproject\.toml|requirements\.txt|composer\.json|"
+    r"pom\.xml|build\.gradle(?:\.kts)?|package\.json|go\.mod|\.nvmrc|\.node-version|Package\.swift|Podfile|CMakeLists\.txt|"
+    r"Directory\.Build\.props|[^/]+\.(?:csproj|vbproj|fsproj|pbxproj)|(?:Docker|Container)file[^/]*|[^/]+\.dockerfile|(?:docker-)?compose\.ya?ml)$", re.IGNORECASE,
+)
+
+
+def _strip_block_comments(text: str) -> str:
+    return re.sub(r"/\*.*?\*/|<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+
+
+def _read(root: Path, path: str, size: int) -> _Read:
+    out = _Read(path)
+    language = languages.of(path)
+    is_code = language and language is not languages.CONFIG
+    version_file = VERSION_FILE.search(path)
+    if not (language or version_file) or size > (MAX_READ if not version_file else 4_000_000):
+        return out
     try:
-        uses, seen_roles = codeview.read(source)
-    except SyntaxError:
-        return Site(path, _ordered(findings), sorted(algorithms), sorted(roles)) if findings else None
+        text = (root / path).read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return out
+    live = rules.is_live(path)
+    if is_code:
+        out.language = language.name
+    if version_file and live and not re.search(r"(?i)file\.[\w-]*tests?$", path):
+        out.runtimes = platform.read_file(path, text)
+    if path.endswith(".py") and (codeview.ASYMMETRIC in text or ("cryptography.hazmat.primitives" in text and "asymmetric" in text)):
+        out.text = text  # worth a closer look even if qScan finds nothing
+    if language and live:
+        clean = _strip_block_comments(text)
+        out.network = bool(platform.NETWORK.search(clean)) if is_code else False
+        lowered = clean.lower()
+        found = rules.PQC_NAME.search(clean) if any(clue in lowered for clue in rules.PQC_CLUES) else None
+        while found:
+            start = clean.rfind("\n", 0, found.start()) + 1
+            line = clean[start:].split("\n", 1)[0].strip()
+            if not rules.COMMENT.match(line):
+                number = clean.count("\n", 0, start) + 1
+                out.pqc = Finding(path, number, "post-quantum", found[0], "post-quantum", "info", f"Already uses {found[0]}.", line[:160])
+                break
+            end = clean.find("\n", found.end())
+            found = rules.PQC_NAME.search(clean, end) if end > 0 else None
+    if is_code:
+        out.extra = _extra(path, text)
+    return out
 
+
+def _extra(path: str, text: str) -> list[Finding]:
+    found = []
+    clean = _strip_block_comments(text)
+    for rule, suffixes, pattern, algorithm, category, message in rules.EXTRA:
+        if path.endswith(suffixes):
+            for match in pattern.finditer(clean):
+                start = match.start() + len(match[0]) - len(match[0].lstrip())
+                begin = clean.rfind("\n", 0, start) + 1
+                snippet = clean[begin:].split("\n", 1)[0].strip()[:200]
+                if not rules.COMMENT.match(snippet):
+                    line = clean.count("\n", 0, begin) + 1
+                    found.append(Finding(path, line, rule, algorithm, category, "high" if category == "kem" else "medium", message, snippet))
+    return found
+
+
+def findings_in(root: Path, path: str) -> list[Finding]:
+    """Scan one file. Used to check a draft without scanning the whole project again."""
+    text = (root / path).read_bytes().decode("utf-8", errors="replace")
+    return _combine([f for f in run_qscan(root, (path,)) if _ours(f)], _extra(path, text), text)
+
+
+def _ours(finding: Finding) -> bool:
+    return not (
+        rules.mistaken(finding.rule, finding.snippet) or rules.OTHER_PROBLEMS.match(finding.rule) or finding.rule == "dep-vulnerable"
+    )
+
+
+def _combine(found: list[Finding], extra: list[Finding], text: str) -> list[Finding]:
+    clean = _strip_block_comments(text)
+    if any("MLKEM768" in line and not rules.COMMENT.match(line) for line in clean.splitlines()):
+        found = [f for f in found if not f.rule.startswith("proxy-")]
+    lines = {f.line for f in found}
+    return found + [e for e in extra if e.line not in lines]
+
+
+def scan(project: Project) -> list[Site]:
+    """Return the files this project can fix."""
+    return survey(project).sites
+
+
+def survey(project: Project, progress: Callable[[str], None] = lambda message: None) -> Report:
+    """Scan the whole project."""
+    started = time.monotonic()
+    progress("Looking for RSA, ECC and other classical crypto")
+    files = list(_walk(project.root, project.source))
+    with ThreadPoolExecutor(9) as pool:
+        first_pass = pool.submit(run_qscan, project.root, project.source, progress)
+        reads = list(pool.map(lambda f: _read(project.root, *f), files))
+        raw = first_pass.result()
+    report = Report()
+    by_file: dict[str, list[Finding]] = {}
+    for finding in raw:
+        if rules.mistaken(finding.rule, finding.snippet):
+            continue
+        if finding.rule == "dep-vulnerable":
+            report.libraries.append(finding)
+        elif rules.OTHER_PROBLEMS.match(finding.rule):
+            if rules.is_live(finding.file):
+                report.other.append(finding)
+        else:
+            by_file.setdefault(finding.file, []).append(finding)
+
+    for item in reads:
+        if item.language:
+            report.languages[item.language] += 1
+        if item.pqc:
+            report.done.append(item.pqc)
+        found = by_file.pop(item.path, [])
+        text = item.text or (_text(project.root, item.path) if found or item.extra else "")
+        site = _site(item.path, _combine(found, item.extra, text), text)
+        if site:
+            _file_away(report, site)
+    for path, found in by_file.items():  # files we skip but qScan reads, such as key stores
+        _file_away(report, _site(path, found, ""))
+    report.has_network = any(item.network for item in reads)
+    for item in reads:
+        if item.runtimes:
+            report.runtimes[item.path] = item.runtimes
+    if report.has_network:
+        _connections(report, [runtime for runtimes in report.runtimes.values() for runtime in runtimes])
+    report.files = len(files)
+    report.sites.sort(key=lambda site: site.path)
+    report.seconds = time.monotonic() - started
+    return report
+
+
+def _text(root: Path, path: str) -> str:
+    return (root / path).read_bytes().decode("utf-8", errors="replace")
+
+
+def _file_away(report: Report, site: Site) -> None:
+    if not rules.is_live(site.path):
+        report.not_live.append(site.path)
+    elif site.action == rules.WAIT:
+        report.waiting.append(site)
+    else:
+        report.sites.append(site)
+
+
+def _connections(report: Report, found: list[platform.Runtime]) -> None:
+    for item in platform.summarise(found):
+        places = sorted(item.places, key=lambda p: (p[0].count("/"), p[0]))
+        severity = {"old": "medium", "check": "low", "ok": "info"}[item.verdict]
+        findings = [Finding(path, line, item.rule, "TLS key exchange", "key-exchange", severity, item.message, text) for path, line, text in places]
+        if item.verdict == platform.OK:
+            report.done.append(findings[0])
+            continue
+        path = places[0][0]
+        taken = next((s for s in report.sites if s.path == path), None)
+        if taken:  # one item per file, because one draft covers it
+            taken.findings += findings
+            if item.step and item.step not in taken.step:
+                taken.step = " ".join(filter(None, (taken.step, item.step)))
+            continue
+        report.sites.append(
+            Site(
+                path, findings, ["TLS key exchange"], [codeview.AGREES], action=rules.SETTING, step=item.step, connection=True,
+                draftable=languages.of(path) is not None and (item.verdict == platform.OLD or item.rule == "runtime-node"),
+            )
+        )
+
+
+def rescan(project: Project, report: Report, path: str) -> None:
+    """Refresh one file after a change was applied to it."""
+    for group in (report.sites, report.waiting, report.leave):
+        group[:] = [site for site in group if site.path != path]
+    report.done[:] = [done for done in report.done if done.file != path]
+    text = (project.root / path).read_bytes().decode("utf-8", errors="replace")
+    site = _site(path, findings_in(project.root, path), text)
+    if site:
+        _file_away(report, site)
+    if VERSION_FILE.search(path):
+        report.runtimes[path] = platform.read_file(path, text) if rules.is_live(path) else []
+        kept_sites = []
+        for existing in report.sites:
+            if existing.connection:
+                continue
+            existing.findings = [f for f in existing.findings if not f.rule.startswith("runtime-")]
+            if existing.findings:
+                kept_sites.append(existing)
+        report.sites[:] = kept_sites
+        report.done[:] = [done for done in report.done if not done.rule.startswith("runtime-")]
+        if report.has_network:
+            _connections(report, [runtime for runtimes in report.runtimes.values() for runtime in runtimes])
+    elif rules.PQC_NAME.search(_strip_block_comments(text)):
+        report.done += filter(None, [_read(project.root, path, len(text)).pqc])
+    report.sites.sort(key=lambda s: s.path)
+
+
+# Deciding what a file's findings mean
+
+
+def _site(path: str, findings: list[Finding], text: str) -> Site | None:
+    if path.endswith(".py") and text:
+        site = _python_site(path, list(findings), text)
+        if site is not NotImplemented:
+            return site
+    if not findings:
+        return None
+    actions = {f.rule: rules.action(f.rule) for f in findings}
+    action = min((a for a, _ in actions.values()), key=ORDER.index)
+    kept = [f for f in findings if actions[f.rule][0] == action]
+    lines = text.splitlines()
+    in_use = [f for f in kept if not codeview.is_import(f.snippet)]
+    legacy_only = bool(text and in_use) and all(codeview.in_legacy(lines, f.line) for f in in_use)
+    language = languages.of(path)
+    return Site(
+        path, _ordered(findings), _algorithms(kept), sorted({rules.role(f.rule, f.category, text) for f in kept}),
+        legacy_only=legacy_only, action=action, reason=next((r for a, r in actions.values() if a == action and r), ""),
+        draftable=bool(language) and 0 < len(text) < MAX_DRAFT and not legacy_only and action in (rules.FIX, rules.SETTING),
+    )
+
+
+CATEGORY_ROLE = {"kem": codeview.ENCRYPTS, "key-exchange": codeview.AGREES, "signature": codeview.SIGNS}
+
+
+def _python_site(path: str, findings: list[Finding], source: str) -> Site | None:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            uses, seen_roles = codeview.read(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return NotImplemented
+    if not uses:
+        return NotImplemented  # another library, or none: the general rules do better
     lines = source.splitlines()
     reported = {f.line for f in findings}
     for use in uses:
@@ -141,13 +447,21 @@ def _site(project: Project, path: str, findings: list[Finding]) -> Site | None:
         reported.add(use.line)
     if not findings:
         return None
-    if uses:
-        algorithms = {use.family for use in uses}
+    actions = {f.rule: rules.action(f.rule) for f in findings}
+    action = min((a for a, _ in actions.values()), key=ORDER.index)
+    reason = next((r for a, r in actions.values() if a == action and r), "")
+    roles = {CATEGORY_ROLE[f.category] for f in findings if f.category in CATEGORY_ROLE}
     legacy_only = all(codeview.is_legacy(codeview.scope_at(source, f.line)) for f in findings)
     return Site(
-        path, _ordered(findings), sorted(algorithms), sorted(seen_roles or roles),
-        legacy_only=legacy_only, draftable=not legacy_only,
+        path, _ordered(findings), sorted({use.family for use in uses}), sorted(seen_roles or roles),
+        legacy_only=legacy_only, action=action, reason=reason,
+        draftable=not legacy_only and len(source) < MAX_DRAFT and action in (rules.FIX, rules.SETTING),
     )
+
+
+def _algorithms(findings: list[Finding]) -> list[str]:
+    names = {f.algorithm for f in findings}
+    return sorted(names - {"unknown", "Unknown"}) or ["Classical key exchange"]
 
 
 def _ordered(findings: list[Finding]) -> list[Finding]:

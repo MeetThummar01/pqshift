@@ -1,122 +1,224 @@
-"""Command line entry point: pqshift scan | draft | show | approve | reject | log | web"""
+"""Finds quantum-vulnerable encryption in a project, says what to fix first, and drafts the fixes with Claude."""
 
 import argparse
+import difflib
 import sys
+from pathlib import Path
 
-from pqshift import config, drafter, ranking, review, scanner
+from pqshift import plan, review, target
+from pqshift.workspace import ERRORS, Workspace
+
+COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset")
+AI = ["auto", "api", "claude-code", "off"]
+
+
+def _looks_like_target(arg: str) -> bool:
+    return (
+        arg.startswith("-")
+        or bool(target.GITHUB.match(arg))
+        or Path(arg).expanduser().exists()
+        or "/" in arg
+        or "\\" in arg
+        or ":" in arg
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(prog="pqshift", description=__doc__.split(":")[0])
-    parser.add_argument("--project", default="sample_bank", help="folder with a pqshift.toml (default: sample_bank)")
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("scan", help="find RSA and ECC and rank what to fix first")
-    draft = commands.add_parser("draft", help="have Claude draft a replacement and test it")
-    draft.add_argument("path", help="file from the scan, such as bank/kyc.py")
-    draft.add_argument("--ai", default="auto", choices=["auto", "api", "claude-code"])
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv.insert(0, "web")
+    elif argv[0] not in COMMANDS and argv[0] not in ("-h", "--help"):
+        if _looks_like_target(argv[0]):
+            argv.insert(0, "web")  # `pqshift https://github.com/owner/project` is all most people need
+        else:
+            guess = difflib.get_close_matches(argv[0], COMMANDS, n=1, cutoff=0.6)
+            hint = f" Did you mean '{guess[0]}'?" if guess else ""
+            print(f"pqshift: unknown command '{argv[0]}'.{hint} Commands: {', '.join(COMMANDS)}.", file=sys.stderr)
+            return 2
+    args = _parser().parse_args(argv)
+    try:
+        return _run(args)
+    except ERRORS as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pqshift", description=__doc__,
+        epilog="Most people only need: pqshift https://github.com/owner/project",
+    )
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    def add(name: str, text: str, needs_target: bool = True) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=text, description=text)
+        if needs_target:
+            command.add_argument("target", help="a folder or a GitHub link")
+        else:
+            command.add_argument("target", nargs="?", default="", help="a folder or a GitHub link")
+        return command
+
+    def add_ai(command) -> None:
+        command.add_argument("--ai", default="auto", choices=AI, help="how to reach Claude (default: whichever is set up)")
+        command.add_argument("--model", default="", help="Claude model name override (default: built-in selection)")
+
+    web = add("web", "scan a project and open the review page (the default)", needs_target=False)
+    web.add_argument("--port", type=int, default=8420)
+    web.add_argument("--no-browser", action="store_true", help="print the address instead of opening it")
+    add_ai(web)
+    add_ai(add("scan", "print what to fix, most urgent first"))
+    written = add("plan", "write the upgrade plan as Markdown")
+    written.add_argument("-o", "--output", type=Path, help="file to write (default: print it)")
+    add_ai(written)
+    draft = add("draft", "have Claude draft replacements and check them")
+    draft.add_argument("files", nargs="*", help="files from the scan, such as bank/kyc.py")
+    draft.add_argument("--top", type=int, default=0, metavar="N", help="draft the N most urgent files")
+    draft.add_argument("--run-tests", action="store_true", default=None, help="also run the project's tests, which runs its code on this computer")
+    add_ai(draft)
     for name, text in (("show", "print a draft's diff and checks"), ("approve", "apply a draft"), ("reject", "turn a draft down")):
-        command = commands.add_parser(name, help=text)
+        command = add(name, text)
         command.add_argument("draft_id")
         if name != "show":
             command.add_argument("--by", required=True, help="your name, for the log")
         if name == "reject":
             command.add_argument("--reason", required=True)
-    commands.add_parser("log", help="print every draft and decision")
-    web = commands.add_parser("web", help="open the review page on this computer")
-    web.add_argument("--port", type=int, default=8420)
-    web.add_argument("--ai", default="auto", choices=["auto", "api", "claude-code"])
-    args = parser.parse_args(argv)
-    try:
-        return _run(args)
-    except (config.ConfigError, scanner.ScanError, drafter.DraftError, review.ReviewError) as error:
-        print(f"Error: {error}", file=sys.stderr)
-        return 1
+    add("log", "print every draft and decision")
+    add("diff", "print the git diff of approved changes")
+    reset = add("reset", "discard approved edits in a cached GitHub clone and sync upstream")
+    reset.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    return parser
+
+
+def _say(message: str) -> None:
+    print(f"{message}...", file=sys.stderr, flush=True)
 
 
 def _run(args) -> int:
-    project = config.load(args.project)
-    reviews = review.Reviews(project)
+    if args.command == "web":
+        from pqshift.web.app import serve
 
-    if args.command == "scan":
-        for item in ranking.rank(project, scanner.scan(project)):
-            band = "Upgraded" if item.site.legacy_only else item.band
-            print(f"{item.score:>3}  {band:<9} {item.site.path:<24} {', '.join(item.site.algorithms):<5} {item.asset.data}")
-            for part in item.parts:
-                print(f"       {part.points:>2}/{part.out_of:<3} {part.label}: {part.reason}")
+        serve(args.target, args.port, args.ai, open_browser=not args.no_browser, model=args.model)
+        return 0
+    if args.command in ("scan", "plan", "draft"):
+        space = Workspace(args.target, args.ai, getattr(args, "run_tests", None), _say, model=args.model)
+        return {"scan": _scan, "plan": _plan, "draft": _draft}[args.command](space, args)
+    if args.command == "diff":
+        patch = target.diff_project(args.target)
+        print(patch, end="" if patch.endswith("\n") or not patch else "\n")
+        return 0
+    if args.command == "reset":
+        if not args.yes:
+            if not sys.stdin.isatty():
+                raise review.ReviewError("Reset needs --yes when not running in an interactive terminal.")
+            if input(f"Discard local changes in the cached copy of {args.target}? Type yes: ").strip().lower() != "yes":
+                print("Nothing was changed.")
+                return 1
+        path = target.reset_cached_repo(args.target)
+        print(f"Reset {path}.")
         return 0
 
-    if args.command == "draft":
-        site = find_site(project, args.path)
-        before = review.read_source(project, site.path)
-        name, ask = drafter.choose_source(args.ai)
-        last = reviews.latest(site.path)
-        reason = last["reason"] if last and last["status"] == review.REJECTED else ""
-        result = drafter.write_draft(project, site, before, ask, name, reason, progress=lambda m: print(f"{m}..."))
-        record = reviews.save(site, before, result)
-        _print_checks(record)
-        print(f"\nDraft {record['id']} is {record['status']}. Read it with: pqshift show {record['id']}")
-        return 0 if record["status"] == review.READY else 1
-
+    # These only need the saved drafts, so they don't scan again.
+    reviews = review.Reviews(target.open_project(args.target))
     if args.command == "show":
-        record = reviews.get(args.draft_id)
-        print(review.diff(record))
-        print(f"\n{record['summary']}")
-        for title, key in (("Look closely at", "look_closely_at"), ("Before release", "before_release")):
-            if record[key]:
-                print(f"\n{title}:")
-                print("\n".join(f"- {line}" for line in record[key]))
-        print()
-        _print_checks(record)
+        _show(reviews.get(args.draft_id))
         return 0
-
     if args.command == "approve":
-        record = reviews.get(args.draft_id)
-        if not sys.stdin.isatty():
-            raise review.ReviewError("Approval needs a person at the keyboard. Run this in a terminal.")
-        print(review.diff(record))
-        if input(f"\nApply this to {record['path']}? Type yes: ").strip().lower() != "yes":
-            print("Nothing was changed.")
-            return 1
-        reviews.approve(args.draft_id, args.by, record["after_sha256"])
-        print(f"Applied to {record['path']}.")
-        return 0
-
+        return _approve(reviews, args)
     if args.command == "reject":
         reviews.reject(args.draft_id, args.by, args.reason)
         print("Rejected. The next draft will be told why.")
         return 0
+    entries, intact = reviews.history()
+    for entry in entries:
+        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  {entry['draft']}")
+    print("The log is intact." if intact else "WARNING: someone has edited the log.")
+    return 0 if intact else 1
 
-    if args.command == "log":
-        entries, intact = reviews.history()
-        for entry in entries:
-            print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  {entry['draft']}")
-        print("The log is intact." if intact else "WARNING: someone has edited the log.")
-        return 0 if intact else 1
 
-    from pqshift.web.app import serve
-
-    serve(project, args.port, args.ai)
+def _scan(space: Workspace, args) -> int:
+    ranked, report = space.ranked, space.report
+    print(f"{space.project.name}: {plan.headline(ranked, report)}\n")
+    for item in ranked:
+        band = "Upgraded" if item.site.legacy_only else item.band
+        print(f"{item.score:>3}  {band:<9} {item.site.path}")
+        print(f"               {item.asset.data}. {'' if item.site.legacy_only else item.site.step}")
+    for reason, paths in plan.groups(report.waiting):
+        print(f"\nWaiting for others, {len(paths)} files such as {paths[0]}\n               {reason}")
+    if report.leave:
+        print(f"\nNo change needed in {len(report.leave)} files, according to Claude.")
+    if space.note:
+        print(f"\n{space.note}")
     return 0
 
 
-def find_site(project: config.Project, path: str) -> scanner.Site:
-    """Return the scanned file at this path, if a draft makes sense for it."""
-    path = path.replace("\\", "/")
-    for site in scanner.scan(project):
-        if site.path == path:
-            if site.legacy_only:
-                raise review.ReviewError(f"{path} is already upgraded. It only uses the old algorithm to read old records.")
-            if not site.draftable:
-                raise review.ReviewError(f"{path} isn't Python, so it needs a manual fix.")
-            return site
-    raise review.ReviewError(f"The scan found nothing to fix in {path}.")
+def _plan(space: Workspace, args) -> int:
+    text = space.plan()
+    if args.output:
+        args.output.write_text(text, encoding="utf-8", newline="\n")
+        print(f"Wrote {args.output.resolve()}")
+    else:
+        print(text)
+    return 0
+
+
+def _draft(space: Workspace, args) -> int:
+    if args.top < 0:
+        raise review.ReviewError("--top must be 0 or greater.")
+    files = args.files or [r.site.path for r in space.ranked if r.site.draftable][: args.top]
+    if not files:
+        raise review.ReviewError("Name a file from the scan, or use --top 3 to draft the three most urgent.")
+    saved, failed = [], []
+    for path in files:
+        try:
+            record = space.draft(path, args.run_tests, _say)
+        except ERRORS as error:
+            print(f"\n{path}\nERROR: {error}", file=sys.stderr)
+            failed.append(path)
+            continue
+        print(f"\n{record['path']}")
+        _print_checks(record)
+        print(f"Draft {record['id']} is {record['status']}. Read it with: pqshift show {args.target} {record['id']}")
+        if record["status"] == review.READY:
+            saved.append(record["path"])
+        else:
+            failed.append(record["path"])
+    if len(files) > 1:
+        print(f"\nFinished {len(files)} files: {len(saved)} ready, {len(failed)} failed or errored.")
+    return 1 if failed else 0
+
+
+def _show(record: dict) -> None:
+    print(review.diff(record))
+    print(f"\n{record['summary']}")
+    for title, key in (("Look closely at", "look_closely_at"), ("Before release", "before_release")):
+        if record[key]:
+            print(f"\n{title}:")
+            print("\n".join(f"- {line}" for line in record[key]))
+    print()
+    _print_checks(record)
+
+
+def _approve(reviews: review.Reviews, args) -> int:
+    record = reviews.get(args.draft_id)
+    if not sys.stdin.isatty():
+        raise review.ReviewError("Approval needs a person at the keyboard. Run this in a terminal.")
+    _show(record)
+    if input(f"\nApply this to {record['path']}? Type yes: ").strip().lower() != "yes":
+        print("Nothing was changed.")
+        return 1
+    reviews.approve(args.draft_id, args.by, record["after_sha256"])
+    print(f"Applied to {reviews.project.root / record['path']}.")
+    return 0
 
 
 def _print_checks(record: dict) -> None:
     for check in record["checks"]:
-        print(f"{'PASS' if check['passed'] else 'FAIL'}  {check['name']}: {check['detail']}")
+        word = {True: "PASS", False: "FAIL", None: "SKIP"}[check["passed"]]
+        print(f"{word}  {check['name']}: {check['detail']}")
 
 
 if __name__ == "__main__":

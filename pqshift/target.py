@@ -1,0 +1,126 @@
+"""Turns a folder or a GitHub link into something to scan."""
+
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+
+from pqshift import config
+
+GITHUB = re.compile(
+    r"^(?:https?://(?:www\.)?|git@|ssh://git@)?github\.com[/:]([A-Za-z0-9][\w-]*)/(\w[\w.-]*?)(?:\.git)?(?:/(?:tree|blob)/([^/?#]+)(?:/([^?#]*))?)?(?:[/?#].*)?$"
+)
+CLONE_TIMEOUT = 600
+SAMPLE = Path(__file__).resolve().parent.parent / "sample_bank"
+
+
+class TargetError(Exception):
+    pass
+
+
+def home() -> Path:
+    """Where pqshift keeps the scanner and its copies of GitHub projects."""
+    return Path(os.environ.get("PQSHIFT_HOME") or Path.home() / ".pqshift")
+
+
+def _repo_dir(owner: str, repo: str, branch: str = "") -> Path:
+    suffix = f"__{re.sub(r'[^A-Za-z0-9._-]', '_', branch)}" if branch else ""
+    return home() / "repos" / f"{owner}__{repo}{suffix}"
+
+
+def open_project(target: str, run_tests: bool | None = None, progress=lambda message: None) -> config.Project:
+    """Load a project from a folder or a GitHub link.
+
+    Its tests stay off unless the caller turns them on, because running them runs its code.
+    The sample bank is ours, so its tests are on by default.
+    """
+    target = target.strip().strip('"')
+    if not target:
+        raise TargetError("Give a folder or a GitHub link.")
+    link = GITHUB.match(target)
+    if link and not Path(target).exists():
+        owner, repo, branch, subdir = link.groups()
+        folder = _repo_dir(owner, repo, branch or "")
+        _download(owner, repo, folder / "code", progress, branch or "")
+        project = config.load(folder / "code", f"{owner}/{repo}" + (f"@{branch}" if branch else ""), folder / "state", bool(run_tests))
+        if subdir:
+            sub = (project.root / subdir.strip("/")).resolve()
+            if not sub.is_relative_to(project.root) or not sub.exists():
+                raise TargetError(f"{subdir} does not exist in {owner}/{repo}.")
+            return replace(project, source=(subdir.strip("/"),))
+        return project
+    root = Path(target).expanduser()
+    if not root.is_dir():
+        raise TargetError(f"{target} is not a folder or a GitHub link such as https://github.com/owner/project.")
+    ours = root.resolve() == SAMPLE
+    return config.load(root, run_tests=ours if run_tests is None else run_tests)
+
+
+def diff_project(target: str) -> str:
+    """Return the git diff for approved changes in a target folder or cached GitHub clone."""
+    project = open_project(target)
+    if not (project.root / ".git").exists():
+        raise TargetError(f"{project.root} is not a git repository.")
+    res = _git("-C", str(project.root), "diff")
+    if res.returncode:
+        raise TargetError(res.stderr.strip() or "Could not run git diff.")
+    return res.stdout
+
+
+def reset_cached_repo(target: str) -> Path:
+    """Discard approved edits in a cached GitHub clone and sync it back to upstream."""
+    link = GITHUB.match(target.strip().strip('"'))
+    if not link:
+        raise TargetError("Reset only applies to cached GitHub links.")
+    owner, repo, branch, _ = link.groups()
+    code = _repo_dir(owner, repo, branch or "") / "code"
+    if not (code / ".git").is_dir():
+        raise TargetError(f"No cached copy found for {owner}/{repo}.")
+    args = ["-C", str(code), "fetch", "-q", "--depth", "1", "origin", branch or "HEAD"]
+    if _git(*args, timeout=CLONE_TIMEOUT).returncode == 0:
+        _git("-C", str(code), "reset", "-q", "--hard", "FETCH_HEAD")
+    else:
+        _git("-C", str(code), "reset", "-q", "--hard", "HEAD")
+    _git("-C", str(code), "clean", "-fd")
+    return code
+
+
+def _git(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    # Symlinks and hooks stay off: the code comes from a stranger, and we only want to read it.
+    command = ["git", "-c", "core.symlinks=false", "-c", "core.longpaths=true", "-c", "core.hooksPath=", *args]
+    env = os.environ | {"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+    try:
+        return subprocess.run(
+            command, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except FileNotFoundError:
+        raise TargetError("Git is needed to download a project from GitHub.") from None
+    except subprocess.TimeoutExpired:
+        raise TargetError(f"The download did not finish within {timeout // 60} minutes.") from None
+
+
+def _download(owner: str, repo: str, code: Path, progress, branch: str = "") -> None:
+    if (code / ".git").is_dir():
+        # Keep a copy that holds approved changes. Otherwise bring it up to date.
+        status = _git("-C", str(code), "status", "--porcelain")
+        if status.returncode == 0 and not status.stdout.strip():
+            progress(f"Updating {owner}/{repo}")
+            if _git("-C", str(code), "fetch", "-q", "--depth", "1", "origin", branch or "HEAD", timeout=CLONE_TIMEOUT).returncode == 0:
+                _git("-C", str(code), "reset", "-q", "--hard", "FETCH_HEAD")
+        return
+    progress(f"Downloading {owner}/{repo}")
+    code.parent.mkdir(parents=True, exist_ok=True)
+    partial = code.with_name("code.partial")
+    shutil.rmtree(partial, ignore_errors=True)
+    cmd = ["clone", "-q", "--depth", "1", "--single-branch", "--no-tags"]
+    if branch:
+        cmd += ["--branch", branch]
+    cmd += ["--", f"https://github.com/{owner}/{repo}.git", str(partial)]
+    result = _git(*cmd, timeout=CLONE_TIMEOUT)
+    if result.returncode:
+        reason = result.stderr.strip().splitlines()[-1:] or ["unknown error"]
+        raise TargetError(f"Could not download {owner}/{repo}: {reason[0]}")
+    partial.rename(code)

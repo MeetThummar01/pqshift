@@ -3,7 +3,7 @@
     40  how sensitive the data is
     35  whether it outlives today's encryption
     15  who can reach it
-    10  how serious qScan says the weakness is
+    10  how serious the weakness is
 """
 
 from dataclasses import dataclass
@@ -73,6 +73,8 @@ def score(site: Site, asset: Asset, policy: Policy, year: int | None = None) -> 
     year = year or date.today().year
     worst = min((f.severity for f in site.findings), key=SEVERITIES.index)
     known = asset.data if asset.declared else "Nobody has described this file, so it is treated as restricted"
+    if asset.source:
+        known += f", {asset.source}"
     return Ranked(
         site,
         asset,
@@ -80,7 +82,7 @@ def score(site: Site, asset: Asset, policy: Policy, year: int | None = None) -> 
             Part("Sensitivity", SENSITIVITY[asset.sensitivity], 40, f"{asset.sensitivity.capitalize()}. {known}."),
             _time_part(site, asset, policy, year),
             Part("Reach", EXPOSURE[asset.exposure], 15, f"{EXPOSURE_TEXT[asset.exposure]}."),
-            Part("Weakness", SEVERITY[worst], 10, f"qScan's worst severity here is {worst}."),
+            Part("Weakness", SEVERITY[worst], 10, f"The worst finding here is rated {worst}."),
         ),
     )
 

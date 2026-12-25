@@ -1,6 +1,6 @@
 const token = document.querySelector('meta[name="token"]').content;
 const byId = (id) => document.getElementById(id);
-let state = { items: [], log: [], jobs: {} };
+let state = { project: null, items: [], log: [], jobs: {}, aside: [], opening: {} };
 let selected = decodeURIComponent(location.hash.slice(1)) || null;
 let polling = null;
 
@@ -48,12 +48,27 @@ async function refresh() {
 const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "done" };
 
 function render() {
-  const open = state.items.filter((i) => !i.upgraded).length;
-  const done = state.items.length - open;
-  byId("counts").textContent = `${open} to fix, ${done} upgraded`;
+  const busy = state.opening.running;
+  byId("start").hidden = busy || Boolean(state.project);
+  byId("working").hidden = !busy;
+  byId("working").textContent = busy ? `${state.opening.message}` : "";
+  byId("result").hidden = busy || !state.project;
+  byId("project").textContent = busy ? "" : state.project ?? "";
+  document.title = state.project && !busy ? `${state.project} | pqshift` : "pqshift";
+  if (state.opening.error) notify(state.opening.error);
+  if (busy || !state.project) return;
+  const done = state.items.filter((i) => i.upgraded).length;
+  byId("headline").textContent = state.headline + (done ? ` ${done} upgraded.` : "");
+  byId("note").textContent = state.note;
+  byId("note").hidden = !state.note;
+  byId("queue").hidden = !state.items.length;
   byId("queue").replaceChildren(...state.items.map(queueRow));
   const item = state.items.find((i) => i.path === selected);
-  byId("detail").replaceChildren(...(item ? detail(item) : [h("p", {}, "The scan found no RSA or ECC in this project.")]));
+  byId("detail").replaceChildren(...(item ? detail(item) : [h("p", {}, "There is nothing to fix here. The lists below show what else the scan saw.")]));
+  byId("aside").replaceChildren(...state.aside.filter((g) => g.rows.length).map((g) =>
+    h("details", { className: "log" }, h("summary", {}, g.title), h("table", {}, g.rows.map((row) =>
+      h("tr", {}, h("td", { className: "wrap" }, row.text), h("td", { className: "wrap" }, h("code", {}, row.files.slice(0, 4).join(", ")),
+        row.count > 4 && ` and ${row.count - 4} more`)))))));
   renderLog();
 }
 
@@ -82,19 +97,19 @@ function queueRow(item) {
 }
 
 function detail(item) {
-  const parts = [h("h2", {}, item.path), h("p", { className: "soft" }, `${item.data}. Owner: ${item.owner}.`)];
+  const parts = [h("h2", {}, item.path), h("p", { className: "soft" }, item.owner === "Unassigned" ? `${item.data}.` : `${item.data}. Owner: ${item.owner}.`)];
   if (item.upgraded) {
     parts.push(h("p", { style: "margin-top:12px" }, item.findings.length
       ? `New data uses the approved algorithms. Records saved earlier still depend on ${item.algorithms.join(" and ")} until you re-encrypt or re-sign them.`
       : "New data uses the approved algorithms, and no RSA or ECC is left in this file."));
   } else {
-    parts.push(h("h3", {}, `Why it scores ${item.score} out of 100`), h("table", {}, item.parts.map((p) =>
+    parts.push(h("h3", {}, "What to do"), h("p", {}, item.step), h("h3", {}, `Why it scores ${item.score} out of 100`), h("table", {}, item.parts.map((p) =>
       h("tr", {}, h("td", { className: "name" }, p.label), h("td", { className: "points" }, `${p.points} of ${p.out_of}`), h("td", {}, p.reason)))));
   }
   if (item.findings.length) {
     parts.push(h("h3", {}, item.upgraded ? "Still used to read old records" : "What the scan found"),
       h("div", { className: "scroll" }, h("table", {}, item.findings.map((f) =>
-        h("tr", {}, h("td", { className: "points" }, `Line ${f.line}`), h("td", {}, h("code", {}, f.snippet), h("br"), h("span", { className: "soft" }, f.message)))))));
+        h("tr", {}, h("td", { className: "points" }, f.file === item.path ? `Line ${f.line}` : `${f.file}, line ${f.line}`), h("td", {}, h("code", {}, f.snippet), h("br"), h("span", { className: "soft" }, f.message)))))));
   }
   return [...parts, ...draftSection(item)];
 }
@@ -110,20 +125,22 @@ function draftSection(item) {
   const active = draft && draft.status !== "rejected" && !(draft.status === "approved" && !item.upgraded);
   if (!active) {
     if (draft?.status === "rejected") out.push(h("p", {}, `${draft.reviewer} rejected the last draft: ${draft.reason}`));
-    if (!item.draftable) return item.upgraded ? [] : [...out, h("p", {}, "This file isn't Python, so it needs a manual fix.")];
-    return [...out, h("p", { style: "margin-bottom:12px" }, "Claude writes the new version and pqshift tests it on a copy. Your code stays as it is until you approve."), draftButton(item, "Draft a replacement")];
+    if (!item.draftable) return item.upgraded ? [] : [...out, h("p", {}, "This one needs a person. Follow the step above.")];
+    if (!state.can_draft) return [...out, h("p", {}, "Drafting needs Claude. Log in with Claude Code or set ANTHROPIC_API_KEY, then start pqshift again.")];
+    return [...out, h("p", { style: "margin-bottom:12px" }, "Claude writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
   }
 
   out.push(h("p", {}, draft.summary));
   for (const [title, lines] of [["Look closely at", draft.look_closely_at], ["Before release", draft.before_release]]) {
     if (lines.length) out.push(h("h3", {}, title), h("ul", {}, lines.map((l) => h("li", {}, l))));
   }
+  if (draft.also.length) out.push(h("p", { style: "margin-top:12px" }, `It also changes ${draft.also.join(" and ")}.`));
   const tries = draft.attempts === 1 ? "first attempt" : `attempt ${draft.attempts}`;
   out.push(h("h3", {}, `Checks, ${tries}`), h("table", {}, draft.checks.map((c) =>
-    h("tr", { className: c.passed ? "" : "fail" },
-      h("td", { className: `points ${c.passed ? "done" : "now"}` }, c.passed ? "Pass" : "Fail"),
+    h("tr", { className: c.passed === false ? "fail" : "" },
+      h("td", { className: `points ${c.passed ? "done" : c.passed === null ? "next" : "now"}` }, c.passed ? "Pass" : c.passed === null ? "Not run" : "Fail"),
       h("td", { className: "name" }, c.name),
-      h("td", {}, c.passed ? c.detail : h("pre", {}, c.detail))))));
+      h("td", {}, c.passed !== false ? c.detail : h("pre", {}, c.detail))))));
   out.push(h("h3", {}, "Changes"), diffView(draft.diff));
 
   if (draft.status === "approved") {
@@ -132,20 +149,27 @@ function draftSection(item) {
   }
   out.push(h("h3", {}, "Your decision"));
   if (draft.status === "failed") {
-    out.push(h("p", { style: "margin-bottom:12px" }, "This draft failed a check, so it can't be approved."), draftButton(item, "Draft again"));
+    out.push(h("p", { style: "margin-bottom:12px" }, "This draft failed a check, so it can't be approved."), ...draftForm(item, "Draft again"));
     return out;
   }
   out.push(decisionForm(draft));
   return out;
 }
 
-function draftButton(item, label) {
+function draftForm(item, label) {
+  if (!item.tests) return [draftButton(item, label)];
+  const box = h("input", { type: "checkbox", checked: state.run_tests });
+  return [h("label", { className: "check" }, box, h("span", {}, "Also run the project's tests: ", h("code", {}, item.tests),
+    state.run_tests ? "" : ". This runs the project's code on your computer, so only tick it if you trust the project.")), draftButton(item, label, box)];
+}
+
+function draftButton(item, label, box) {
   const button = h("button", { type: "button", className: "act" }, label);
   button.onclick = async () => {
     button.disabled = true;
     notify();
     try {
-      state.jobs[item.path] = await call("/api/draft", { path: item.path });
+      state.jobs[item.path] = await call("/api/draft", { path: item.path, run_tests: box ? box.checked : false });
     } catch (error) {
       notify(error.message);
     }
@@ -179,7 +203,7 @@ function decisionForm(draft) {
   };
   form.onsubmit = (event) => {
     event.preventDefault();
-    send("/api/approve", { draft: draft.id, reviewer: name.value, sha256: draft.after_sha256 }, "Testing again, then applying", approve);
+    send("/api/approve", { draft: draft.id, reviewer: name.value, sha256: draft.after_sha256 }, "Checking again, then applying", approve);
   };
   reject.onclick = () => {
     reason.required = true;
@@ -204,17 +228,19 @@ function renderLog() {
     h("tr", {}, h("td", {}, when(e.time)), h("td", {}, e.event), h("td", {}, e.path), h("td", {}, e.by), h("td", {}, e.reason || ""))));
 }
 
-// While Claude is drafting, update the progress line. Redraw fully only when a job ends,
+// While a scan or a draft runs, update its progress line. Redraw fully only when one ends,
 // so typing in another file's form is never interrupted for long.
 function watchJobs() {
-  if (polling || !Object.values(state.jobs).some((j) => j.running)) return;
+  const running = (s) => s.opening.running || Object.values(s.jobs).some((j) => j.running);
+  if (polling || !running(state)) return;
   polling = setInterval(async () => {
-    let jobs;
-    try { jobs = await call("/api/jobs"); } catch { return; }
-    const ended = Object.keys(jobs).some((p) => state.jobs[p]?.running && !jobs[p].running);
-    state.jobs = jobs;
+    let now;
+    try { now = await call("/api/jobs"); } catch { return; }
+    const ended = (state.opening.running && !now.opening.running) || Object.keys(now.jobs).some((p) => state.jobs[p]?.running && !now.jobs[p].running);
+    Object.assign(state, now);
+    if (state.opening.running) byId("working").textContent = state.opening.message;
     const line = byId("progress");
-    if (line && jobs[selected]) line.textContent = `${jobs[selected].message}. This usually takes a minute or two.`;
+    if (line && now.jobs[selected]) line.textContent = `${now.jobs[selected].message}. This usually takes a minute or two.`;
     if (ended) {
       clearInterval(polling);
       polling = null;
@@ -225,7 +251,25 @@ function watchJobs() {
         watchJobs();
       } else await refresh();
     }
-  }, 1500);
+  }, 1000);
 }
+
+async function openProject(target) {
+  notify();
+  try {
+    state.opening = await call("/api/open", { target });
+    selected = null;
+  } catch (error) {
+    notify(error.message);
+  }
+  render();
+  watchJobs();
+}
+
+byId("open").onsubmit = (event) => {
+  event.preventDefault();
+  openProject(byId("target").value);
+};
+for (const button of document.querySelectorAll("[data-target]")) button.onclick = () => openProject(button.dataset.target);
 
 refresh();

@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from pqshift import cli, drafter, review, scanner
+from pqshift import claude, cli, drafter, review, scanner
 from pqshift.web import app as web
 
 from conftest import PQC_VAULT, RSA_VAULT, reply
@@ -12,10 +12,11 @@ from conftest import PQC_VAULT, RSA_VAULT, reply
 @pytest.fixture
 def saved(project):
     """A project with one draft that passed its checks."""
-    site = scanner.scan(project)[0]
-    draft = drafter.write_draft(project, site, RSA_VAULT, lambda p: reply(PQC_VAULT), "test")
-    reviews = review.Reviews(project)
-    return project, reviews, reviews.save(site, RSA_VAULT, draft)
+    tested = project.with_tests(True)
+    site = scanner.scan(tested)[0]
+    draft = drafter.write_draft(tested, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    reviews = review.Reviews(tested)
+    return tested, reviews, reviews.save(site, RSA_VAULT, draft)
 
 
 def current(project):
@@ -94,28 +95,52 @@ def test_editing_the_log_is_noticed(saved):
 def test_the_command_line_needs_a_person(saved, capsys, monkeypatch):
     project, _, record = saved
     monkeypatch.setattr("sys.stdin", open(project.root / "pytest.ini"))
-    assert cli.main(["--project", str(project.root), "approve", record["id"], "--by", "Priya"]) == 1
+    assert cli.main(["approve", str(project.root), record["id"], "--by", "Priya"]) == 1
     assert "person at the keyboard" in capsys.readouterr().err
     assert current(project) == RSA_VAULT
 
 
 def test_the_page_drafts_rejects_and_approves(project, monkeypatch):
     prompts = []
-    fake = lambda name: ("test", lambda p: prompts.append(p) or reply(PQC_VAULT))
-    monkeypatch.setattr(drafter, "choose_source", fake)
-    app = web.create_app(project)
+
+    def ask(question):
+        prompts.append(question.prompt)
+        if "protects" in question.schema.get("properties", {}).get("files", {}).get("items", {}).get("properties", {}):
+            return {
+                "files": [{
+                    "path": "app/vault.py",
+                    "protects": "Customer notes",
+                    "sensitivity": "confidential",
+                    "protect_years": 10,
+                    "exposure": "internal",
+                    "stored": False,
+                    "action": "fix_in_code",
+                    "waiting_on": "",
+                    "step": "Replace RSA with ML-KEM-768.",
+                }]
+            }
+        return reply(PQC_VAULT)
+
+    monkeypatch.setattr(claude, "choose", lambda name="auto": ("test", ask))
+    app = web.create_app()
     client = app.test_client()
     headers = {"X-Pqshift-Token": app.config["TOKEN"]}
 
     def post(url, **body):
         return client.post(url, json=body, headers=headers)
 
+    assert post("/api/open", target=str(project.root)).status_code == 202
+    for _ in range(300):
+        if not client.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.05)
+
     def draft():
-        assert post("/api/draft", path="app/vault.py").status_code == 202
+        assert post("/api/draft", path="app/vault.py", run_tests=True).status_code == 202
         for _ in range(300):
-            if not client.get("/api/jobs").get_json()["app/vault.py"]["running"]:
+            if not client.get("/api/jobs").get_json()["jobs"]["app/vault.py"]["running"]:
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         return client.get("/api/state").get_json()["items"][0]["draft"]
 
     first = draft()

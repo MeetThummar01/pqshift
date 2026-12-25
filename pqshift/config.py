@@ -1,7 +1,11 @@
-"""Reads pqshift.toml, which says what each file protects and which algorithms to use."""
+"""Settings for one project. Everything has a default, so a project needs no pqshift.toml.
+
+A pqshift.toml corrects what pqshift would otherwise guess: what each file protects, how
+long for, which algorithms are approved and how to run the tests.
+"""
 
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 SENSITIVITIES = ("restricted", "confidential", "internal", "public")
@@ -24,6 +28,7 @@ class Asset:
     stored: bool
     owner: str
     declared: bool = True
+    source: str = ""  # who said so, when it isn't pqshift.toml
 
 
 @dataclass(frozen=True)
@@ -41,16 +46,23 @@ class Project:
     test_command: tuple[str, ...]
     policy: Policy
     assets: dict[str, Asset]
+    name: str = ""
+    state: Path | None = None
+    run_tests: bool = False  # off until a person agrees to run this project's code
+    guesses: dict[str, Asset] = field(default_factory=dict)
 
     @property
     def state_dir(self) -> Path:
-        return self.root / ".pqshift"
+        return self.state or self.root / ".pqshift"
+
+    def with_tests(self, run: bool) -> "Project":
+        return replace(self, run_tests=run)
 
     def asset(self, path: str) -> Asset:
-        """Return what a file protects. Unlisted files count as the most sensitive kind."""
-        return self.assets.get(path) or Asset(
+        """Return what a file protects: from pqshift.toml, else a guess, else the most sensitive kind."""
+        return self.assets.get(path) or self.guesses.get(path) or Asset(
             path=path,
-            data="Not described in pqshift.toml",
+            data="Not described yet",
             sensitivity="restricted",
             protect_years=10,
             exposure="external",
@@ -86,19 +98,29 @@ def _asset(entry: dict) -> Asset:
     )
 
 
-def load(root: Path | str) -> Project:
+def load(root: Path | str, name: str = "", state: Path | None = None, run_tests: bool = False) -> Project:
     root = Path(root).resolve()
+    if not root.is_dir():
+        raise ConfigError(f"There is no folder {root}.")
     path = root / "pqshift.toml"
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        raise ConfigError(f"No pqshift.toml in {root}.") from None
+        raw = {}
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path} is not UTF-8 text.") from None
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"{path} is not valid TOML: {error}") from None
 
     project = raw.get("project", {})
-    if not project.get("source") or not project.get("test_command"):
-        raise ConfigError("[project] needs both source and test_command.")
+    for key in ("source", "test_command"):
+        value = project.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(part, str) for part in value):
+            raise ConfigError(f"[project] {key} must be a list of strings.")
+    source = tuple(project.get("source") or ["."])
+    for folder in source:
+        if not (root / folder).resolve().is_relative_to(root):
+            raise ConfigError(f"The source folder {folder} is outside the project.")
     try:
         policy = Policy(**raw.get("policy", {}))
     except TypeError as error:
@@ -108,8 +130,11 @@ def load(root: Path | str) -> Project:
     assets = [_asset(entry) for entry in raw.get("asset", [])]
     return Project(
         root=root,
-        source=tuple(project["source"]),
-        test_command=tuple(project["test_command"]),
+        source=source,
+        test_command=tuple(project.get("test_command", [])),
         policy=policy,
         assets={asset.path: asset for asset in assets},
+        name=name or root.name,
+        state=state,
+        run_tests=run_tests,
     )

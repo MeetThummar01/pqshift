@@ -11,11 +11,13 @@ from datetime import datetime, timezone
 from difflib import unified_diff
 
 from pqshift import checks
+from pqshift.checks import Edit
 from pqshift.config import Project
 from pqshift.drafter import Draft
-from pqshift.scanner import Site
+from pqshift.scanner import Finding, Site
 
 READY, FAILED, APPROVED, REJECTED = "ready", "failed", "approved", "rejected"
+TESTS = "The project's tests pass"
 _lock = threading.RLock()
 
 
@@ -27,9 +29,23 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def fingerprint(record: dict) -> str:
+    """A hash of everything the reviewer approves: the new file and any build file changes."""
+    edits = record.get("edits") or []
+    return digest(record["after"] + json.dumps(edits, sort_keys=True) if edits else record["after"])
+
+
 def read_source(project: Project, path: str) -> str:
     """Read a source file exactly as stored, including its line endings."""
-    return (project.root / path).read_bytes().decode("utf-8")
+    file = (project.root / path).resolve()
+    if not file.is_relative_to(project.root):
+        raise ReviewError(f"{path} is outside the project.")
+    try:
+        return file.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise ReviewError(f"{path} is not UTF-8 text, so pqshift can't edit it safely.") from None
+    except OSError as error:
+        raise ReviewError(f"Could not read {path}: {error.strerror}.") from None
 
 
 def _now() -> str:
@@ -46,6 +62,8 @@ class Reviews:
 
     def save(self, site: Site, before: str, draft: Draft) -> dict:
         code = draft.code.replace("\n", "\r\n") if "\r\n" in before else draft.code
+        if before.startswith("\ufeff") and not code.startswith("\ufeff"):
+            code = "\ufeff" + code
         record = {
             "id": f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}",
             "path": site.path,
@@ -55,7 +73,10 @@ class Reviews:
             "algorithms": site.algorithms,
             "before": before,
             "after": code,
-            "after_sha256": digest(code),
+            "edits": [asdict(edit) for edit in draft.edits],
+            "connection": site.connection,
+            "tested": any(check.name == TESTS and check.passed for check in draft.checks),
+            "rules": sorted({f.rule for f in site.findings}),
             "summary": draft.summary,
             "look_closely_at": draft.look_closely_at,
             "before_release": draft.before_release,
@@ -64,6 +85,7 @@ class Reviews:
             "failures": draft.failures,
             "source": draft.source,
         }
+        record["after_sha256"] = fingerprint(record)
         with _lock:
             self._write(record)
             self._log("draft saved", record, by="pqshift", status=record["status"])
@@ -83,8 +105,19 @@ class Reviews:
                 return record
         return None
 
+    def approved(self) -> list[dict]:
+        """Return the newest draft of each file, where that draft was approved."""
+        newest: dict[str, dict] = {}
+        for file in sorted(self.drafts_dir.glob("*.json")):
+            record = json.loads(file.read_text(encoding="utf-8"))
+            newest[record["path"]] = record
+        return [record for record in newest.values() if record["status"] == APPROVED]
+
     def _write(self, record: dict) -> None:
         self.drafts_dir.mkdir(parents=True, exist_ok=True)
+        ignore = self.project.state_dir / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n")  # drafts stay out of the project's own repository
         _replace(self.drafts_dir / f"{record['id']}.json", json.dumps(record, indent=2))
 
     # Decisions
@@ -100,28 +133,36 @@ class Reviews:
             record = self.get(draft_id)
             if record["status"] != READY:
                 raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
-            if not digest(record["after"]) == record["after_sha256"] == seen_sha256:
+            if not fingerprint(record) == record["after_sha256"] == seen_sha256:
                 raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
-            if read_source(self.project, record["path"]) != record["before"]:
-                raise ReviewError(f"{record['path']} has changed since this draft was written. Draft it again.")
+            self._unchanged(record, "has changed since this draft was written")
 
             # Other files may have changed since the draft was tested, so test it again.
-            site = Site(record["path"], [], record["algorithms"], record["roles"])
-            results = checks.run_all(self.project, site, record["before"], record["after"])
+            edits = tuple(Edit(**edit) for edit in record.get("edits", []))
+            findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
+            site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
+            project = self.project.with_tests(record.get("tested", self.project.run_tests))
+            results = checks.run_all(project, site, record["before"], record["after"], edits)
             record["checks"] = [asdict(check) for check in results]
-            if not results[-1].passed:
+            if results[-1].passed is False:
                 record["status"] = FAILED
                 self._write(record)
                 self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
                 raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
-            if read_source(self.project, record["path"]) != record["before"]:
-                raise ReviewError(f"{record['path']} changed while the checks ran. Draft it again.")
+            self._unchanged(record, "changed while the checks ran")
 
+            for edit in edits:
+                _replace(self.project.root / edit.path, edit.after)
             _replace(self.project.root / record["path"], record["after"])
             record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
             self._write(record)
             self._log("approved and applied", record, by=reviewer)
         return record
+
+    def _unchanged(self, record: dict, problem: str) -> None:
+        for item in (record, *record.get("edits", [])):
+            if read_source(self.project, item["path"]) != item["before"]:
+                raise ReviewError(f"{item['path']} {problem}. Draft it again.")
 
     def reject(self, draft_id: str, reviewer: str, reason: str) -> dict:
         reviewer, reason = _named(reviewer), reason.strip()
@@ -178,9 +219,9 @@ def _replace(path, text: str) -> None:
 
 
 def diff(record: dict) -> str:
-    return "\n".join(
-        unified_diff(
-            record["before"].splitlines(), record["after"].splitlines(),
-            f"current/{record['path']}", f"draft/{record['path']}", lineterm="",
-        )
-    )
+    """The whole change as one diff, build files last."""
+    parts = []
+    for item in (record, *record.get("edits", [])):
+        before, after = (item[key].removeprefix("\ufeff").splitlines() for key in ("before", "after"))
+        parts += unified_diff(before, after, f"current/{item['path']}", f"draft/{item['path']}", lineterm="")
+    return "\n".join(parts)

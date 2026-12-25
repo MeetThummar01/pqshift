@@ -1,7 +1,8 @@
-"""Checks a drafted file before anyone is asked to approve it.
+"""Checks a drafted change before anyone is asked to approve it.
 
-Everything runs against a temporary copy of the project. The static checks come first,
-because the last ones execute code that a model wrote.
+The checks read the code first and only then, if the person allows it, run the project's tests
+on a temporary copy. That order matters, because the tests execute code that a model wrote.
+Python gets the closest reading. checks_other.py covers the other languages.
 """
 
 import ast
@@ -13,27 +14,42 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from pqshift import codeview
+from pqshift import codeview, languages, scanner
 from pqshift.config import Project
-from pqshift.scanner import ScanError, Site, run_qscan
+from pqshift.scanner import ScanError, Site
 
-TEST_TIMEOUT = 180
-SKIP = shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift")
+TEST_TIMEOUT = 600
+SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift", "target", ".gradle"}
 SAFE_IMPORTS = {"base64", "hashlib", "hmac", "json", "secrets", "struct", "typing", "collections", "dataclasses"}
 BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "globals", "vars"}
 PQC_CLASSES = {
-    "ML-KEM-768": "MLKEM768PrivateKey", "ML-KEM-1024": "MLKEM1024PrivateKey",
-    "ML-DSA-65": "MLDSA65PrivateKey", "ML-DSA-87": "MLDSA87PrivateKey",
+    "ML-KEM-768": ("MLKEM768PrivateKey", "MLKEM768PublicKey"),
+    "ML-KEM-1024": ("MLKEM1024PrivateKey", "MLKEM1024PublicKey"),
+    "ML-DSA-65": ("MLDSA65PrivateKey", "MLDSA65PublicKey"),
+    "ML-DSA-87": ("MLDSA87PrivateKey", "MLDSA87PublicKey"),
 }
 # The only environment variables the tests get. API keys and other secrets stay out.
-KEEP_ENV = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "LANG"}
+KEEP_ENV = {
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "LANG", "USERPROFILE",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "JAVA_HOME", "GOPATH", "GOCACHE", "GOROOT",
+    "CARGO_HOME", "RUSTUP_HOME", "DOTNET_ROOT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+}
 
 
 @dataclass(frozen=True)
 class Check:
     name: str
-    passed: bool
+    passed: bool | None  # None means it was not run
     detail: str
+
+
+@dataclass(frozen=True)
+class Edit:
+    """A change to a second file, such as a new library in a build file."""
+
+    path: str
+    before: str
+    after: str
 
 
 def _interface(source: str) -> dict[str, str]:
@@ -80,26 +96,42 @@ def _imports(tree: ast.AST) -> set[str]:
 def check_safe(before: str, after: str) -> Check:
     """Refuse code that reaches for files, processes or packages the original didn't use."""
     name = "No unexpected imports or calls"
-    tree = ast.parse(after)
-    allowed = _imports(ast.parse(before))
+    old_tree, tree = ast.parse(before), ast.parse(after)
+    allowed = _imports(old_tree)
+    before_calls = {n.func.id for n in ast.walk(old_tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    before_os_attrs = {
+        n.attr for n in ast.walk(old_tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "os"
+    }
+    before_dunders = {n.attr for n in ast.walk(old_tree) if isinstance(n, ast.Attribute) and n.attr.startswith("__")}
+    os_aliases = {"os"}
     problems = []
     for module in sorted(_imports(tree) - allowed):
         if module == "os" or module.split(".")[0] in SAFE_IMPORTS | {"cryptography"}:
             continue
         problems.append(f"imports {module}")
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BANNED_CALLS:
-            if f"{node.func.id}(" not in before:
-                problems.append(f"calls {node.func.id}() on line {node.lineno}")
         if isinstance(node, ast.Import):
-            # `import os as x` would hide later uses of os from the check below.
-            problems += [f"renames os on line {node.lineno}" for i in node.names if i.name == "os" and i.asname]
+            for item in node.names:
+                if item.name == "os" and item.asname:
+                    problems.append(f"renames os on line {node.lineno}")
+                    os_aliases.add(item.asname)
         if isinstance(node, ast.ImportFrom) and node.module == "os":
-            problems += [f"imports os.{i.name}" for i in node.names if i.name != "urandom"]
-        if isinstance(node, ast.Attribute) and ast.unparse(node.value) == "os" and node.attr != "urandom":
-            if f"os.{node.attr}" not in before:
+            for item in node.names:
+                if item.name != "urandom":
+                    problems.append(f"imports os.{item.name}")
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in os_aliases:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    os_aliases.add(target.id)
+                    problems.append(f"aliases os on line {node.lineno}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BANNED_CALLS:
+            if node.func.id not in before_calls:
+                problems.append(f"calls {node.func.id}() on line {node.lineno}")
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_aliases and node.attr != "urandom":
+            if node.attr not in before_os_attrs:
                 problems.append(f"uses os.{node.attr} on line {node.lineno}")
-        if isinstance(node, ast.Attribute) and node.attr.startswith("__") and f".{node.attr}" not in before:
+        if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr not in before_dunders:
             problems.append(f"uses {node.attr} on line {node.lineno}")
     if problems:
         return Check(name, False, "; ".join(problems))
@@ -117,25 +149,43 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
     ]
     tree = ast.parse(after)
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and codeview.is_legacy(node.name):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and codeview.is_legacy(node.name):
             for call in ast.walk(node):
-                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
-                    if call.func.attr in {"sign", "encrypt", "generate_private_key", "generate", "generate_key"}:
-                        problems.append(
-                            f"{node.name} calls {call.func.attr}() on line {call.lineno}, "
-                            "but legacy code may only decrypt or verify"
-                        )
+                if not isinstance(call, ast.Call):
+                    continue
+                called = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
+                if called in {"sign", "encrypt", "generate_private_key", "generate", "generate_key"}:
+                    problems.append(
+                        f"{node.name} calls {called}() on line {call.lineno}, "
+                        "but legacy code may only decrypt or verify"
+                    )
 
     # Look at real attribute and name nodes, so mentioning ML-KEM in a comment doesn't count.
     names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     names |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
     needed = []
     if site.harvestable:
-        needed.append(project.policy.encryption)
-        problems += [f"never calls {m}()" for m in ("encapsulate", "decapsulate") if m not in names]
+        wanted = project.policy.encryption
+        other = "ML-KEM-1024" if wanted == "ML-KEM-768" else "ML-KEM-768"
+        needed.append(wanted)
+        if any(cls in names for cls in PQC_CLASSES[other]):
+            problems.append(f"uses {other} instead of {wanted}")
+        has_kem_key = any(cls in names for cls in PQC_CLASSES[wanted])
+        has_kem_op = any(op in names for op in ("encapsulate", "decapsulate"))
+        if not (has_kem_op or (has_kem_key and "generate" in names)):
+            problems.append("never calls encapsulate or decapsulate")
+        if not (has_kem_key or has_kem_op):
+            problems.append(f"does not generate or load a {wanted} key")
     if codeview.SIGNS in site.roles:
-        needed.append(project.policy.signatures)
-    problems += [f"does not generate a {alg} key" for alg in needed if PQC_CLASSES[alg] not in names]
+        wanted_sig = project.policy.signatures
+        other_sig = "ML-DSA-87" if wanted_sig == "ML-DSA-65" else "ML-DSA-65"
+        needed.append(wanted_sig)
+        if any(cls in names for cls in PQC_CLASSES[other_sig]):
+            problems.append(f"uses {other_sig} instead of {wanted_sig}")
+        has_dsa_key = any(cls in names for cls in PQC_CLASSES[wanted_sig])
+        has_dsa_op = any(op in names for op in ("sign", "verify"))
+        if not (has_dsa_key or has_dsa_op):
+            problems.append(f"does not use a {wanted_sig} key")
     if problems:
         return Check(name, False, "; ".join(problems))
     kept = sorted({use.family for use in uses})
@@ -143,13 +193,17 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
     return Check(name, True, f"New data uses {' and '.join(needed)}.{tail}")
 
 
-def check_rescan(copy: Path, project: Project, site: Site, after: str) -> Check:
-    name = "qScan agrees"
+def check_rescan(site: Site, after: str) -> Check:
+    name = "The scanner agrees"
     try:
-        findings = [f for f in run_qscan(copy, project.source) if f.file == site.path]
+        findings = scan_text(site.path, after)
     except ScanError as error:
         return Check(name, False, str(error))
-    left = [f for f in findings if not codeview.is_legacy(codeview.scope_at(after, f.line))]
+    if site.path.endswith(".py"):
+        left = [f for f in findings if not codeview.is_legacy(codeview.scope_at(after, f.line))]
+    else:
+        lines = after.splitlines()
+        left = [f for f in findings if not (codeview.in_legacy(lines, f.line) or codeview.is_import(f.snippet))]
     if left:
         return Check(name, False, "; ".join(f"line {f.line}: {f.message}" for f in left))
     if findings:
@@ -158,18 +212,69 @@ def check_rescan(copy: Path, project: Project, site: Site, after: str) -> Check:
     return Check(name, True, "No findings left in this file.")
 
 
-def check_tests(copy: Path, project: Project) -> Check:
+def scan_text(path: str, text: str) -> list[scanner.Finding]:
+    """Scan one drafted file on its own, leaving out what other parties have to fix."""
+    from pqshift import rules
+
+    with tempfile.TemporaryDirectory(prefix="pqshift-", ignore_cleanup_errors=True) as folder:
+        target = Path(folder) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(text.encode("utf-8"))
+        found = scanner.findings_in(Path(folder), path)
+    return [f for f in found if rules.action(f.rule)[0] != rules.WAIT]
+
+
+def _copy(project: Project, copy: Path, skip_node_modules: set[str] = ()) -> None:
+    """Copy the project, without following links that lead out of it."""
+
+    def skip(folder, names):
+        return [n for n in names if n in SKIP or os.path.islink(os.path.join(folder, n))]
+
+    shutil.copytree(project.root, copy, ignore=skip)
+    skip_dirs = set(skip_node_modules)
+    for here, folders, _ in os.walk(project.root):
+        folders[:] = [f for f in folders if f not in SKIP and not os.path.islink(os.path.join(here, f))]
+        packages = Path(here) / "node_modules"
+        if not packages.is_dir() or packages.is_symlink():
+            continue
+        rel = Path(here).relative_to(project.root).as_posix()
+        if rel in skip_dirs:
+            continue
+        dest = copy / packages.relative_to(project.root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(packages), str(dest))
+        else:
+            os.symlink(packages, dest)
+
+
+def test_plan(project: Project, path: str) -> tuple[str, list[str]] | None:
+    """Return the folder and command to test with: from pqshift.toml, else guessed."""
+    if project.test_command:
+        return ".", [part.replace("{python}", sys.executable) for part in project.test_command]
+    return languages.test_command(project.root, path)
+
+
+def check_tests(copy: Path, folder: str, command: list[str]) -> Check:
     name = "The project's tests pass"
-    command = [part.replace("{python}", sys.executable) for part in project.test_command]
     env = {k: v for k, v in os.environ.items() if k.upper() in KEEP_ENV}
-    env |= {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"}
+    env |= {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "CI": "1"}
+    here = copy / folder
+    exe_name = Path(command[0]).name.lower()
+    if exe_name.startswith("python"):
+        # Ensure the copied tree shadows any editable install inside the target's .venv.
+        env["PYTHONPATH"] = str(copy) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if command[0].startswith("gradlew") or command[0].startswith("mvnw"):
+        command = [str(here / command[0]), *command[1:]]
     try:
         result = subprocess.run(
-            command, cwd=copy, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            command, cwd=here, env=env, stdin=subprocess.DEVNULL, capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
-        return Check(name, False, f"The tests did not finish within {TEST_TIMEOUT} seconds.")
+        return Check(name, False, f"The tests did not finish within {TEST_TIMEOUT // 60} minutes.")
     except OSError as error:
         return Check(name, False, f"Could not start the tests: {error}")
     output = (result.stdout + result.stderr).strip()
@@ -178,35 +283,80 @@ def check_tests(copy: Path, project: Project) -> Check:
     return Check(name, True, output.splitlines()[-1] if output else "Exit code 0")
 
 
-def run_original_tests(project: Project) -> Check:
-    """Run the tests on an unchanged copy, so a draft isn't blamed for an old failure."""
+def run_tests(project: Project, path: str, after: str | None = None, edits: tuple[Edit, ...] = ()) -> Check:
+    """Run the tests on a copy, with or without a drafted change."""
+    name = "The project's tests pass"
+    plan = test_plan(project, path)
+    if not project.run_tests:
+        return Check(name, None, "Not run. Running them runs this project's code, so you have to allow it.")
+    if not plan:
+        return Check(name, None, "Not run. pqshift could not find this project's tests. Set test_command in pqshift.toml.")
     with tempfile.TemporaryDirectory(prefix="pqshift-", ignore_cleanup_errors=True) as folder:
         copy = Path(folder) / "project"
-        shutil.copytree(project.root, copy, ignore=SKIP)
-        return check_tests(copy, project)
+        pkg_dirs = {
+            (Path(e.path).parent.as_posix() or ".") for e in edits if e.path.endswith("package.json")
+        }
+        _copy(project, copy, skip_node_modules=pkg_dirs)
+        if after is not None:
+            (copy / path).write_bytes(after.encode("utf-8"))
+            for edit in edits:
+                (copy / edit.path).write_bytes(edit.after.encode("utf-8"))
+        if pkg_dirs:
+            npm = shutil.which("npm")
+            if not npm:
+                return Check(name, False, "npm is needed to install updated Node dependencies.")
+            for pkg_dir in sorted(pkg_dirs):
+                res = subprocess.run(
+                    [npm, "install", "--ignore-scripts", "--no-audit", "--no-fund"],
+                    cwd=copy / pkg_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT,
+                )
+                if res.returncode:
+                    return Check(name, False, (res.stderr or res.stdout).strip()[-3000:] or "npm install failed")
+        return check_tests(copy, *plan)
 
 
-def run_all(project: Project, site: Site, before: str, after: str) -> list[Check]:
+def run_all(project: Project, site: Site, before: str, after: str, edits: tuple[Edit, ...] = ()) -> list[Check]:
     """Run every check in order and stop at the first failure."""
-    try:
-        ast.parse(after)
-    except (SyntaxError, ValueError) as error:
-        return [Check("It is valid Python", False, str(error))]
-    results = [Check("It is valid Python", True, "Parsed without errors.")]
-    for check in (
-        lambda: check_interface(before, after),
-        lambda: check_safe(before, after),
-        lambda: check_replacement(project, site, after),
-    ):
-        results.append(check())
-        if not results[-1].passed:
-            return results
+    from pqshift import checks_other as other
 
-    with tempfile.TemporaryDirectory(prefix="pqshift-", ignore_cleanup_errors=True) as folder:
-        copy = Path(folder) / "project"
-        shutil.copytree(project.root, copy, ignore=SKIP)
-        (copy / site.path).write_text(after, encoding="utf-8", newline="")
-        results.append(check_rescan(copy, project, site, after))
-        if results[-1].passed:
-            results.append(check_tests(copy, project))
+    before, after = before.removeprefix("\ufeff"), after.removeprefix("\ufeff")
+    if site.path.endswith(".py"):
+        steps = [
+            lambda: _valid_python(after),
+            lambda: check_interface(before, after),
+            lambda: check_safe(before, after),
+            lambda: check_replacement(project, site, after) if codeview.read(before)[0] else other.check_replacement(site, after),
+            lambda: check_rescan(site, after),
+        ]
+    elif languages.of(site.path) is languages.CONFIG:
+        steps = [lambda: other.check_syntax(site.path, before, after), lambda: other.check_safe(site.path, before, after),
+                 lambda: other.check_setting(site, before, after)]
+    else:
+        steps = [
+            lambda: other.check_syntax(site.path, before, after),
+            lambda: other.check_interface(site.path, before, after),
+            lambda: other.check_safe(site.path, before, after),
+            lambda: other.check_replacement(site, after),
+            lambda: check_rescan(site, after),
+        ]
+    if edits:
+        for edit in edits:
+            steps.append(lambda e=edit: other.check_syntax(e.path, e.before, e.after))
+            steps.append(lambda e=edit: other.check_safe(e.path, e.before, e.after))
+    if edits or languages.BUILD_FILES.search(site.path):
+        steps.append(lambda: other.check_build_files([*edits, *([Edit(site.path, before, after)] if languages.BUILD_FILES.search(site.path) else [])]))
+    steps.append(lambda: run_tests(project, site.path, after, edits))
+    results = []
+    for step in steps:
+        results.append(step())
+        if results[-1].passed is False:
+            break
     return results
+
+
+def _valid_python(source: str) -> Check:
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError) as error:
+        return Check("It is valid Python", False, str(error))
+    return Check("It is valid Python", True, "Parsed without errors.")

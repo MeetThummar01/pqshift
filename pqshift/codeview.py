@@ -7,9 +7,10 @@ forged until the quantum computer exists. This module settles the question.
 """
 
 import ast
+import re
 from dataclasses import dataclass
 
-ENCRYPTS, AGREES, SIGNS = "encryption", "key agreement", "signature"
+from pqshift.rules import AGREES, ENCRYPTS, SIGNS
 
 ASYMMETRIC = "cryptography.hazmat.primitives.asymmetric"
 CLASSICAL_MODULES = {"rsa", "ec", "dsa", "dh", "x25519", "x448", "ed25519", "ed448", "padding"}
@@ -44,6 +45,7 @@ class Use:
 class _Reader(ast.NodeVisitor):
     def __init__(self):
         self.modules: dict[str, str] = {}
+        self.asymmetric_aliases: set[str] = set()
         self.names: dict[str, tuple[str, str]] = {}
         self.uses: list[Use] = []
         self.roles: set[str] = set()
@@ -53,7 +55,9 @@ class _Reader(ast.NodeVisitor):
     def visit_ImportFrom(self, node):
         for item in node.names:
             local = item.asname or item.name
-            if node.module == ASYMMETRIC and item.name in CLASSICAL_MODULES:
+            if node.module == "cryptography.hazmat.primitives" and item.name == "asymmetric":
+                self.asymmetric_aliases.add(local)
+            elif node.module == ASYMMETRIC and item.name in CLASSICAL_MODULES:
                 self.modules[local] = item.name
             elif node.module and node.module.startswith(ASYMMETRIC + "."):
                 module = node.module.removeprefix(ASYMMETRIC + ".")
@@ -79,6 +83,13 @@ class _Reader(ast.NodeVisitor):
         if isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id in self.modules:
                 return self.modules[node.value.id], node.attr
+            if (
+                isinstance(node.value, ast.Attribute)
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id in self.asymmetric_aliases
+                and node.value.attr in CLASSICAL_MODULES
+            ):
+                return node.value.attr, node.attr
             full = ast.unparse(node)
             if full.startswith(ASYMMETRIC + "."):
                 parts = full.removeprefix(ASYMMETRIC + ".").split(".")
@@ -155,3 +166,47 @@ def scope_at(source: str, line: int) -> str:
 def is_legacy(scope: str) -> bool:
     """True for code set aside to read old records: `_legacy_...`, `LEGACY_...` or `_Legacy...`."""
     return any(part.lstrip("_").lower().startswith("legacy") for part in scope.split(".") if part)
+
+
+# Other languages. Indentation is enough to tell which declaration a line sits in.
+
+_LEGACY_NAME = re.compile(r"\b_*legacy\w*\s*[(=:{<]|\b(?:class|object|struct|interface|enum|module)\s+_*legacy", re.IGNORECASE)
+_DECLARES = re.compile(
+    r"^\s*(?:@\w+\s*)?(?:(?:public|private|protected|internal|static|final|const|let|var|val|export|async|pub(?:\(\w+\))?|override|readonly)\s+)*"
+    r"(?:function|def|fun|func|fn|class|object|const|let|var|val|static|private|[\w<>\[\],.?*&]+\s+)[^=(]*\b_*legacy", re.IGNORECASE,
+)
+_IMPORT = re.compile(r"^\s*(?:import\b|from\s+\S+\s+import\b|using\s+[\w.]+;|use\s+[\w:\\{]|#include|require\b|const\s+[^=]+=\s*require\()|^\"[\w./-]+\"$")
+
+
+def is_import(line: str) -> bool:
+    return bool(_IMPORT.match(line))
+
+
+def _indent(line: str) -> int:
+    return len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip())
+
+
+def in_legacy(lines: list[str], number: int) -> bool:
+    """True if a line is inside, or is, a declaration whose name starts with `legacy`."""
+    if not 0 < number <= len(lines):
+        return False
+    line = lines[number - 1]
+    if "legacy" in line.lower() and _DECLARES.match(line):
+        return True
+    depth = _indent(line)
+    for above in reversed(lines[: number - 1]):
+        stripped = above.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _indent(above) >= depth:
+            continue
+        if "legacy" in above.lower() and _LEGACY_NAME.search(above):
+            return True
+        # A line such as `): Boolean {` closes a long signature, so the name is further up at the same depth.
+        depth = _indent(above) + (stripped[0] in "){")
+        if depth == 0:
+            return False
+    return False
+
+
+COMMENT_LINE = re.compile(r"^\s*(?://|\*|#)")

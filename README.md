@@ -1,93 +1,91 @@
 # pqshift
 
-pqshift finds RSA and elliptic-curve encryption in banking code, ranks what to fix first, and has Claude draft the replacement. It tests each draft on a copy of the project. Nothing reaches your source files until a named person approves it.
+pqshift scans repositories for quantum-vulnerable cryptography and unprotected TLS runtimes, ranks what to fix first, and uses Claude to draft replacements. It checks every draft on a temporary copy, and writes nothing to your source files until a named reviewer approves it.
 
-The repo comes with a made-up bank to try it on. The bank has seven files with RSA or ECC written straight into them.
+The repository includes `sample_bank`, a seven-file Python bank app with RSA and ECC wired into passports, card numbers, payments, statements, partner keys, the audit log, and login tokens.
 
 ## Set it up
 
-You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), and Node.js 20 or newer.
+You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/), Node.js 20 or newer, and Git if you scan GitHub URLs.
 
 ```
-npm ci --ignore-scripts
 uv sync
 ```
 
-Claude writes the drafts, and pqshift reaches it in one of two ways. If `ANTHROPIC_API_KEY` is set, it uses the API. Otherwise, if you have Claude Code installed, it uses that login. You can force one with `--ai api` or `--ai claude-code`. The API option also works with a browser sign-in:
+On the first scan, pqshift installs the pinned `@quantakrypto/qscan` package from [pqshift/qscan/package-lock.json](pqshift/qscan/package-lock.json) into `~/.pqshift` using `npm ci --ignore-scripts`.
 
-```
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-```
+Claude reads flagged files during triage and writes replacement drafts. If `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, pqshift calls the Anthropic API. Otherwise, if Claude Code is installed, it uses that login. You can pick `--ai api`, `--ai claude-code`, or `--ai off` for scan and ranking without AI, and override the model with `--model` or `PQSHIFT_MODEL`.
 
 ## Use it
 
-```
-uv run pqshift web
-```
-
-Open http://127.0.0.1:8420. Pick a file, read why it ranks where it does, and ask for a draft. A draft usually takes a minute or two. Then read the diff and approve or reject it. If you reject it, your reason goes into the next draft.
-
-The same steps work from a terminal:
+Point pqshift at a local folder or a GitHub URL to open the review page at `http://127.0.0.1:8420`:
 
 ```
-uv run pqshift scan
-uv run pqshift draft bank/kyc.py
-uv run pqshift show <draft id>
-uv run pqshift approve <draft id> --by "Your name"
-uv run pqshift log
+uv run pqshift sample_bank
+uv run pqshift https://github.com/owner/project
 ```
+
+The same workflow runs in a terminal:
+
+```
+uv run pqshift scan <target>
+uv run pqshift plan <target> -o plan.md
+uv run pqshift draft <target> --top 3 --run-tests
+uv run pqshift show <target> <draft-id>
+uv run pqshift approve <target> <draft-id> --by "Your name"
+uv run pqshift reject <target> <draft-id> --by "Your name" --reason "Why"
+uv run pqshift diff <target>
+uv run pqshift reset <target>
+uv run pqshift log <target>
+```
+
+For GitHub targets, pqshift clones into `~/.pqshift/repos` and stores state outside the clone so target repositories cannot ship pre-approved drafts or tamper with the log.
 
 ## How it works
 
-**The scan.** [qScan](https://github.com/quantakrypto/pqc-tools), the scanner in pqc-tools, finds the lines. In version 0.12.0 it reports every Python RSA key as an encryption key and misses RSA-PSS signing, so pqshift reads the Python itself to work out what each key does. That changes the ranking. Someone can copy encrypted data today and decrypt it in ten years. Nobody can forge a signature until the quantum computer exists.
+**The scan.** [qScan](https://github.com/quantakrypto/pqc-tools) scans the tree while pqshift runs a second pass for patterns qScan misses, such as OpenPGP, Bouncy Castle, PyCryptodome, `@noble/curves`, `dalek`, and C Ed25519 calls, and filters out false DSA alarms on `ML-DSA`. For Python, an AST pass separates encryption, key agreement, and signing. For projects that rely on TLS, [platform.py](pqshift/platform.py) inspects `go.mod`, `Dockerfile`, Compose files, `package.json`, `pom.xml`, `build.gradle`, `Cargo.lock`, and `.csproj` files.
 
-**The ranking.** Each file gets a score out of 100.
+**Triage and ranking.** Each file gets a score out of 100 based on four factors:
 
 | Points | What they measure |
 | --- | --- |
 | 40 | How sensitive the data is |
-| 35 | Whether the data must stay protected past the year RSA and ECC are expected to break. Signatures get 20 at most |
-| 15 | Who can reach it |
-| 10 | How serious qScan says the weakness is |
+| 35 | Whether secrecy must outlast the break year, capped at 20 for signatures |
+| 15 | Who can reach the endpoint |
+| 10 | Severity of the worst finding |
 
-The weights are my judgement, not a standard. The sensitivity, years and reach come from `sample_bank/pqshift.toml`, which you write. A file you haven't described counts as restricted, so it can't slip to the bottom unnoticed. The default break year is 2035. [NIST IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf), final since October 2026, deprecates RSA and ECC after 2030 and disallows them after 2035. That is a compliance date. Nobody knows when a quantum computer will actually break them, so set `quantum_year` earlier if you want more margin.
+You can override guesses in `pqshift.toml`. Undescribed files without filename clues default to restricted sensitivity so nothing drops to the bottom silently. The default break year is 2035, matching [NIST IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf). When AI is enabled, Claude reads up to the 120 highest-risk files to describe what they protect and move third-party dependencies into the waiting list.
 
-**The draft.** Claude gets the file, the scan results and the project files it imports. It has no tools and returns only text. The defaults are ML-KEM-768 for encryption and ML-DSA-65 for signatures. If you must meet CNSA 2.0, change them to ML-KEM-1024 and ML-DSA-87 in `pqshift.toml`.
+**The draft and checks.** Claude receives the target file, nearby callers and callees, and build files, then returns a replacement file and optional build dependency edits. Before anyone can approve a draft, pqshift runs automated checks in order:
 
-**The checks.** A draft must pass all six, in this order. If one fails, Claude sees the error and tries again, up to three times.
+1. Syntax validation, using AST for Python or language tools like `node`, `gofmt`, `javac`, `rustfmt`, `php`, and `ruby` when installed.
+2. Public interface preservation so callers keep working.
+3. Safety checks blocking unexpected imports, network or process calls, and unsafe build-file edits.
+4. Replacement checks ensuring new data uses ML-KEM or ML-DSA and any remaining RSA or ECC code sits in legacy-only decryption or verification helpers.
+5. A clean rescan of the file outside legacy helpers.
+6. The project's own tests on a temporary copy, off by default unless you pass `--run-tests` or tick the box in the web UI.
 
-1. It is valid Python.
-2. Every public name keeps its signature, so other files can still call it.
-3. It has no unexpected imports, and no file or process access.
-4. New data uses the approved algorithms. RSA and ECC survive only in `_legacy_` functions that decrypt or verify.
-5. qScan finds nothing outside those functions.
-6. The project's own tests pass.
+**The approval.** Approval verifies that neither the draft nor the source file changed after review, re-runs the checks, writes atomically, and appends to a hash-chained `log.jsonl`.
 
-**The approval.** pqshift refuses if the source file or the draft changed after you read it. It then runs all six checks again and writes the file. Each decision goes into `.pqshift/log.jsonl`, where every line carries a hash of the one before it.
+## Limits to know before running on real bank code
 
-## Before you use this on real code
-
-- **Old data stays exposed.** An upgraded file still reads old records with RSA. Those records are only safe once you re-encrypt them, and re-encrypting does nothing for copies someone already took.
-- **The checks aren't a sandbox.** The tests run code that a model wrote, on your machine, as you. The checks block the obvious risks and hide your environment variables. For real code, run pqshift in a container or VM with no network.
-- **Your code goes to Anthropic.** The file and the project files it imports are sent to Claude. Clear that with your bank first. Claude Opus 5.6 also requires 30-day data retention.
-- **Reviewer names aren't verified.** Anyone at the keyboard can type any name. Someone who can write to the log can also rebuild its hashes. Connect both to your own sign-in and logging before you rely on them.
-- **Good drafts need good tests.** The sample bank's tests cover tampering, wrong keys and old records. If your tests don't, a passing draft proves much less.
-- **It drafts Python only.** The scan covers other languages, but you fix those by hand.
-- **It doesn't do hybrid encryption.** Some European regulators prefer ML-KEM combined with a classical exchange. pqshift uses ML-KEM alone.
+- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data.
+- **Single-file drafting.** pqshift edits one source file plus build files per draft. Coupled files that share typed classical keys across modules still need coordinated changes noted in `before_release`.
+- **Checks are not a sandbox.** Enabling `--run-tests` runs the target project's test suite and AI-written code on your machine. Run untrusted repositories inside an isolated VM or container.
+- **Code goes to Anthropic.** Target files and related project files are sent to Claude unless you pass `--ai off`.
+- **Reviewer names are unverified.** Anyone at the keyboard can enter any name, and anyone with disk write access can rewrite `log.jsonl`.
 
 ## Run the tests
 
 ```
 uv run pytest
-cd sample_bank && uv run --project .. python -m pytest
+uv run --directory sample_bank --project .. python -m pytest
 ```
 
-To start the demo over, delete `sample_bank/.pqshift` and run `git restore sample_bank/bank`.
+## Keys in the test data
 
-## The keys in the test data
-
-`sample_bank/tests/fixtures/legacy_records.json` contains private keys on purpose. I generated them for the made-up bank so the tests can open records saved before an upgrade. They protect nothing real. Never reuse them.
+`sample_bank/tests/fixtures/legacy_records.json` holds five test private keys generated for the sample app so tests can verify legacy decryption and signature verification. They protect nothing real.
 
 ## License
 
-[MIT](LICENSE). qScan is a separate package under Apache-2.0, and `npm ci` downloads it.
+[MIT](LICENSE). qScan is licensed under Apache-2.0.

@@ -2,22 +2,60 @@
 
 import secrets
 import threading
+import webbrowser
 
-from flask import Flask, abort, jsonify, render_template, request
+from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import drafter, ranking, review, scanner
-from pqshift.cli import find_site
-from pqshift.config import ConfigError, Project
-
-EXPECTED_ERRORS = (ConfigError, scanner.ScanError, drafter.DraftError, review.ReviewError)
+from pqshift import plan, ranking, review, target
+from pqshift.workspace import ERRORS, Workspace
 
 
-def create_app(project: Project, ai: str = "auto") -> Flask:
+def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None, model: str = "") -> Flask:
     app = Flask(__name__)
     app.config["TOKEN"] = secrets.token_urlsafe(32)
-    reviews = review.Reviews(project)
+    app.config["MAX_CONTENT_LENGTH"] = 1_000_000
+    spaces: dict[str, Workspace] = {}  # holds the open project under "now"
+    opening = {"running": False, "message": "", "error": "", "target": ""}
     jobs: dict[str, dict] = {}
-    jobs_lock = threading.Lock()
+    lock = threading.RLock()
+
+    def space() -> Workspace:
+        with lock:
+            if "now" not in spaces:
+                raise review.ReviewError("Open a project first.")
+            return spaces["now"]
+
+    def start_opening(link: str) -> None:
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is already running.")
+            if any(job["running"] for job in jobs.values()):
+                raise review.ReviewError("Claude is still writing a draft. Wait for it, then open another project.")
+            opening.update(running=True, message="Starting", error="", target=link)
+        threading.Thread(target=_open, args=(link,), daemon=True).start()
+
+    def _open(link: str) -> None:
+        def report_progress(message: str) -> None:
+            with lock:
+                opening["message"] = message
+
+        try:
+            opened = Workspace(link, ai, run_tests, report_progress, model=model)
+            with lock:
+                jobs.clear()
+                spaces["now"] = opened
+        except ERRORS as error:
+            with lock:
+                opening["error"] = str(error)
+        except Exception:
+            app.logger.exception("Opening failed")
+            with lock:
+                opening["error"] = "The scan failed. The terminal running pqshift has the details."
+        finally:
+            with lock:
+                opening["running"] = False
+
+    app.config["OPEN"] = start_opening
 
     @app.before_request
     def only_this_page():
@@ -32,12 +70,13 @@ def create_app(project: Project, ai: str = "auto") -> Flask:
     @app.after_request
     def lock_down(response):
         response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'"
+        response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.errorhandler(Exception)
     def explain(error):
-        if isinstance(error, EXPECTED_ERRORS):
+        if isinstance(error, ERRORS):
             return jsonify(error=str(error)), 409
         if hasattr(error, "code"):
             return jsonify(error=error.description), error.code
@@ -46,7 +85,8 @@ def create_app(project: Project, ai: str = "auto") -> Flask:
 
     @app.get("/")
     def page():
-        return render_template("index.html", token=app.config["TOKEN"], project=project.root.name)
+        sample = str(target.SAMPLE) if target.SAMPLE.is_dir() else ""
+        return render_template("index.html", token=app.config["TOKEN"], sample=sample)
 
     @app.get("/favicon.ico")
     def no_icon():
@@ -54,63 +94,95 @@ def create_app(project: Project, ai: str = "auto") -> Flask:
 
     @app.get("/api/state")
     def state():
-        items, listed = [], set()
-        for item in ranking.rank(project, scanner.scan(project)):
-            listed.add(item.site.path)
-            items.append(_item(item, reviews.latest(item.site.path)))
-        for path, asset in project.assets.items():
-            latest = None if path in listed else reviews.latest(path)
-            if latest and latest["status"] == review.APPROVED:
-                items.append(_clean_item(asset, latest))
-        entries, intact = reviews.history()
-        return jsonify(items=items, log=entries[::-1], log_intact=intact, jobs=jobs)
+        with lock:
+            opening_snap = dict(opening)
+            jobs_snap = {k: dict(v) for k, v in jobs.items()}
+            now = spaces.get("now")
+        if now is None:
+            return jsonify(project=None, opening=opening_snap, items=[], jobs={}, log=[], log_intact=True)
+        with now._lock:
+            items, listed = [], set()
+            ranked = now.ranked
+            for item in ranked:
+                listed.add(item.site.path)
+                items.append(_item(now, item, now.reviews.latest(item.site.path)))
+            for record in now.reviews.approved():
+                if record["path"] not in listed:
+                    items.append(_clean_item(now, record))
+            entries, intact = now.reviews.history()
+            return jsonify(
+                project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
+                can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
+                log=entries[::-1], log_intact=intact, jobs=jobs_snap,
+            )
 
     @app.get("/api/jobs")
     def job_list():
-        return jsonify(jobs)
+        with lock:
+            return jsonify(jobs={k: dict(v) for k, v in jobs.items()}, opening=dict(opening))
+
+    @app.get("/plan.md")
+    def plan_file():
+        now = space()
+        name = "".join(c if c.isalnum() or c in "-_" else "-" for c in now.project.name)
+        return Response(
+            now.plan(), mimetype="text/markdown", headers={"Content-Disposition": f'attachment; filename="pqshift-plan-{name}.md"'},
+        )
+
+    @app.post("/api/open")
+    def open_project():
+        start_opening(_field("target"))
+        with lock:
+            return jsonify(dict(opening)), 202
 
     @app.post("/api/draft")
     def draft():
         path = _field("path")
-        with jobs_lock:
+        allow = (request.get_json(silent=True) or {}).get("run_tests")
+        if allow is not None and type(allow) is not bool:
+            abort(400, "run_tests must be true or false.")
+        now = space()
+        now.site(path)
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
             if jobs.get(path, {}).get("running"):
                 raise review.ReviewError(f"A draft for {path} is already being written.")
             jobs[path] = {"running": True, "message": "Starting", "error": ""}
-        try:
-            site = find_site(project, path)
-        except Exception:
-            jobs.pop(path)
-            raise
-        threading.Thread(target=_draft, args=(site,), daemon=True).start()
-        return jsonify(jobs[path]), 202
+            job_snap = dict(jobs[path])
+        threading.Thread(target=_draft, args=(now, path, allow), daemon=True).start()
+        return jsonify(job_snap), 202
 
-    def _draft(site):
-        job = jobs[site.path]
+    def _draft(now: Workspace, path: str, allow: bool | None) -> None:
+        def report_progress(message: str) -> None:
+            with lock:
+                if path in jobs:
+                    jobs[path]["message"] = message
+
         try:
-            before = review.read_source(project, site.path)
-            name, ask = drafter.choose_source(ai)
-            last = reviews.latest(site.path)
-            reason = last["reason"] if last and last["status"] == review.REJECTED else ""
-            result = drafter.write_draft(
-                project, site, before, ask, name, reason, progress=lambda m: job.update(message=m)
-            )
-            reviews.save(site, before, result)
-        except EXPECTED_ERRORS as error:
-            job["error"] = str(error)
+            now.draft(path, allow, report_progress)
+        except ERRORS as error:
+            with lock:
+                if path in jobs:
+                    jobs[path]["error"] = str(error)
         except Exception:
             app.logger.exception("Drafting failed")
-            job["error"] = "Drafting failed. The terminal running pqshift has the details."
+            with lock:
+                if path in jobs:
+                    jobs[path]["error"] = "Drafting failed. The terminal running pqshift has the details."
         finally:
-            job["running"] = False
+            with lock:
+                if path in jobs:
+                    jobs[path]["running"] = False
 
     @app.post("/api/approve")
     def approve():
-        reviews.approve(_field("draft"), _field("reviewer"), _field("sha256"))
+        space().approve(_field("draft"), _field("reviewer"), _field("sha256"))
         return jsonify(ok=True)
 
     @app.post("/api/reject")
     def reject():
-        reviews.reject(_field("draft"), _field("reviewer"), _field("reason"))
+        space().reviews.reject(_field("draft"), _field("reviewer"), _field("reason"))
         return jsonify(ok=True)
 
     return app
@@ -130,32 +202,54 @@ def _draft_view(record: dict | None) -> dict | None:
         "id", "status", "created", "summary", "look_closely_at", "before_release", "checks",
         "attempts", "failures", "source", "after_sha256", "reviewer", "decided", "reason",
     )
-    return {k: record[k] for k in keep if k in record} | {"diff": review.diff(record)}
+    return {k: record[k] for k in keep if k in record} | {
+        "diff": review.diff(record), "also": [edit["path"] for edit in record.get("edits", [])],
+    }
 
 
-def _item(item: ranking.Ranked, latest: dict | None) -> dict:
+def _item(space: Workspace, item: ranking.Ranked, latest: dict | None) -> dict:
     site, asset = item.site, item.asset
     return {
         "path": site.path, "score": item.score, "band": "Upgraded" if site.legacy_only else item.band,
-        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "roles": site.roles,
-        "draftable": site.draftable, "upgraded": site.legacy_only,
+        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": site.step, "action": site.action,
+        "draftable": site.draftable, "upgraded": site.legacy_only, "tests": space.test_command(site.path) if site.draftable else "",
         "parts": [vars(part) for part in item.parts],
-        "findings": [
-            {"line": f.line, "message": f.message, "snippet": f.snippet} for f in site.findings
-        ],
+        "findings": [{"file": f.file, "line": f.line, "message": f.message, "snippet": f.snippet} for f in site.findings[:40]],
         "draft": _draft_view(latest),
     }
 
 
-def _clean_item(asset, latest: dict) -> dict:
+def _clean_item(space: Workspace, record: dict) -> dict:
     """An upgraded file the scanner has nothing left to say about."""
+    asset = space.project.asset(record["path"])
     return {
-        "path": asset.path, "score": 0, "band": "Upgraded", "data": asset.data, "owner": asset.owner,
-        "algorithms": [], "roles": latest["roles"], "draftable": False, "upgraded": True,
-        "parts": [], "findings": [], "draft": _draft_view(latest),
+        "path": record["path"], "score": 0, "band": "Upgraded", "data": asset.data, "owner": asset.owner,
+        "algorithms": [], "step": "", "action": "", "draftable": False, "upgraded": True, "tests": "",
+        "parts": [], "findings": [], "draft": _draft_view(record),
     }
 
 
-def serve(project: Project, port: int, ai: str) -> None:
-    print(f"Review page: http://127.0.0.1:{port}  (Ctrl+C to stop)")
-    create_app(project, ai).run(host="127.0.0.1", port=port, threaded=True)
+def _aside(space: Workspace) -> list[dict]:
+    """Everything the scan saw that isn't work for this project."""
+    report = space.report
+    waiting = [{"text": reason, "files": paths[:50], "count": len(paths)} for reason, paths in plan.groups(report.waiting)]
+    return [
+        {"title": f"Waiting for others ({len(report.waiting)})", "rows": waiting},
+        {"title": f"Already post-quantum ({len(report.done)})",
+         "rows": [{"text": f.message, "files": [f"{f.file}, line {f.line}"], "count": 1} for f in report.done[:50]]},
+        {"title": f"No change needed, according to Claude ({len(report.leave)})",
+         "rows": [{"text": s.step, "files": [s.path], "count": 1} for s in report.leave]},
+        {"title": f"Other security problems ({len(report.other)})",
+         "rows": [{"text": f.message, "files": [f"{f.file}, line {f.line}"], "count": 1} for f in report.other[:50]]},
+    ]
+
+
+def serve(where: str, port: int, ai: str, open_browser: bool = True, model: str = "") -> None:
+    app = create_app(where, ai, model=model)
+    address = f"http://127.0.0.1:{port}"
+    print(f"Review page: {address}  (Ctrl+C to stop)")
+    if where:
+        app.config["OPEN"](where)
+    if open_browser:
+        threading.Timer(1.0, webbrowser.open, [address]).start()
+    app.run(host="127.0.0.1", port=port, threaded=True)

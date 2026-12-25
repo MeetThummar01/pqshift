@@ -4,23 +4,39 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="token" content="{{ token }}">
-  <title>{{ project }} encryption review</title>
+  <title>pqshift</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
   <header class="top">
-    <h1>Quantum-safe upgrades <span>{{ project }}</span></h1>
-    <p id="counts" aria-live="polite">Scanning the code</p>
+    <h1>pqshift <span id="project"></span></h1>
+    <form id="open">
+      <label for="target" class="hidden">Folder or GitHub link</label>
+      <input id="target" name="target" placeholder="Folder or GitHub link" autocomplete="off" spellcheck="false" required>
+      <button class="act" type="submit">Scan</button>
+    </form>
   </header>
   <p id="notice" class="notice" role="alert" hidden></p>
-  <main>
-    <nav id="queue" aria-label="Files to fix, most urgent first"></nav>
-    <section id="detail" aria-live="off"></section>
-  </main>
-  <details class="log">
-    <summary id="log-title">Decision log</summary>
-    <div class="scroll"><table id="log"></table></div>
-  </details>
+  <section id="start" class="start" hidden>
+    <h2>Is this project ready for quantum computers?</h2>
+    <p>Paste a GitHub link or a folder path. pqshift finds the encryption a quantum computer could break, ranks what to fix first, and has Claude draft the changes. Nothing changes until you approve it.</p>
+    <p><button type="button" class="act quiet" data-target="https://github.com/JiRaska/open-bank-oss">Try open-bank-oss</button>
+    {% if sample %}<button type="button" class="act quiet" data-target="{{ sample }}">Try the sample bank</button>{% endif %}</p>
+  </section>
+  <p id="working" class="working" role="status" hidden></p>
+  <div id="result" hidden>
+    <div class="headline"><p id="headline" aria-live="polite"></p><a href="/plan.md" download>Download the plan</a></div>
+    <p id="note" class="headline soft" hidden></p>
+    <main>
+      <nav id="queue" aria-label="Files to fix, most urgent first"></nav>
+      <section id="detail" aria-live="off"></section>
+    </main>
+    <div id="aside"></div>
+    <details class="log">
+      <summary id="log-title">Decision log</summary>
+      <div class="scroll"><table id="log"></table></div>
+    </details>
+  </div>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

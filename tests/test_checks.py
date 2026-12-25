@@ -9,11 +9,11 @@ SITE = Site("app/vault.py", [], ["RSA"], ["encryption"])
 
 
 def last(project, code):
-    return checks.run_all(project, SITE, RSA_VAULT, code)[-1]
+    return checks.run_all(project.with_tests(True), SITE, RSA_VAULT, code)[-1]
 
 
 def test_a_good_draft_passes_every_check_and_leaves_the_project_alone(project):
-    results = checks.run_all(project, SITE, RSA_VAULT, PQC_VAULT)
+    results = checks.run_all(project.with_tests(True), SITE, RSA_VAULT, PQC_VAULT)
     assert len(results) == 6 and all(r.passed for r in results), results
     assert (project.root / "app/vault.py").read_text() == RSA_VAULT
 
@@ -40,7 +40,7 @@ def _legacy_{name}(key, data):
         (PQC_VAULT + "\n().__class__\n", "unexpected imports", "__class__"),
         (RSA_VAULT, "no longer protect", "rsa.generate_private_key"),
         (RSA_VAULT + "\n# MLKEM768PrivateKey encapsulate decapsulate\n", "no longer protect", "never calls encapsulate"),
-        (PQC_VAULT.replace("768", "1024"), "no longer protect", "does not generate a ML-KEM-768 key"),
+        (PQC_VAULT.replace("768", "1024"), "no longer protect", "ML-KEM-1024 instead of ML-KEM-768"),
         (PQC_VAULT + LEGACY.format(name="seal", call="encrypt"), "no longer protect", "may only decrypt or verify"),
     ],
 )
@@ -67,4 +67,9 @@ def test_secrets_in_the_environment_are_hidden_from_the_tests(project, monkeypat
     (project.root / "test_env.py").write_text(
         "import os\ndef test_env():\n    assert 'ANTHROPIC_API_KEY' not in os.environ\n"
     )
-    assert checks.run_original_tests(project).passed
+    assert checks.run_tests(project.with_tests(True), "app/vault.py").passed
+
+
+def test_run_tests_stays_off_when_not_allowed(project):
+    result = checks.run_all(project, SITE, RSA_VAULT, PQC_VAULT)[-1]
+    assert result.passed is None and "allow it" in result.detail

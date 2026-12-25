@@ -1,0 +1,238 @@
+"""Checks for languages other than Python, and for settings files.
+
+They read text, not a syntax tree, so they are stricter about names and layout than a compiler
+would be. The project's own tests and the reviewer still have the last word.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import xml.etree.ElementTree as ElementTree
+from pathlib import Path, PurePosixPath
+
+from pqshift import codeview, languages, platform, rules
+from pqshift.checks import Check, Edit, scan_text
+from pqshift.scanner import ScanError, Site
+
+STRIP = re.compile(
+    r'r(#*)"[\s\S]*?"\1|@"(?:""|[^"])*"|"""[\s\S]*?"""|/\*[\s\S]*?\*/|//[^\n]*|'
+    r'(?<![\w$&])#(?!include|\[|!|define|if|end|el)[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`'
+)
+COMMENTS = re.compile(r"/\*.*?\*/|(?<!:)//[^\n]*|<!--.*?-->|(?:^|\s+)#(?!include|\[|!)[^\n]*", re.S | re.M)
+_STRING_OR_COMMENT = re.compile(
+    r'("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#(?!include|\[|!|define|if|end|el)[^\n]*)',
+    re.M,
+)
+
+
+def _strip_comments(text: str) -> str:
+    """Remove comments while keeping string literals and line numbers intact."""
+    return _STRING_OR_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
+WEAKER = re.compile(r"ML[-_]?KEM[-_]?512|ML[-_]?DSA[-_]?44", re.I)
+KEM, DSA = re.compile(r"ML[-_]?KEM", re.I), re.compile(r"ML[-_]?DSA", re.I)
+# Things code that only reads old records has no reason to do.
+CREATES = re.compile(
+    r"(?:generateKeyPair\w*|\bGenerateKey|initSign|\bSign(?:PKCS1v15|PSS|ASN1|Data|Hash)|publicEncrypt|createSign|openssl_(?:sign|public_encrypt|pkey_new)|"
+    r"\bEncrypt(?:OAEP|PKCS1v15)?|ENCRYPT_MODE|(?i:\.(?:sign|encrypt|SignData|SignHash|GenerateKey))|EVP_DigestSign\w*|EVP_PKEY_(?:Q_)?keygen|EVP_PKEY_encrypt|"
+    r"RSA_public_encrypt|RSA_generate_key_ex|RSA\.Create|ECDsa\.Create|ECDSA_do_sign|SecKeyCreateRandomKey|SecKeyCreateSignature|subtle\.generateKey|SigningKey::random|generate_key)\s*[(,)]"
+)
+CRYPTO_LIBRARY = re.compile(
+    r"bouncycastle|bcprov|bcpkix|bcutil|bcpg|@noble/|liboqs|\bcryptography\b|circl|ml-?_?kem|ml-?_?dsa|aws-lc|hkdf|aes-gcm|\bsha2\b|\bpq-?_?crypto|"
+    r"openssl|swift-crypto|rustls|golang\.org/x/crypto|\"engines\"|\"node\"\s*:\s*\"[\d.>=^~<| ]+\"", re.I,
+)
+BUILD_UNSAFE = re.compile(r"\b(?:curl|wget)\b|https?://|[|;&`]", re.I)
+LAYOUT = re.compile(r"^(?:</?(?:dependency|dependencies|scope|type)>.*|<version>[\w.${}-]+</version>|[\[\]{}(),\"'\s]*|(?:#|//|<!--).*|\"?\w[\w-]*\"?\s*[=:]?\s*[\[{(]|require\s*\(?|\[[\w.-]+\])$")
+
+
+def _run(command: list[str], folder: str) -> tuple[int, str]:
+    result = subprocess.run(command, cwd=folder, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    return result.returncode, (result.stderr or result.stdout).strip()
+
+
+def _parser(language: languages.Language, suffix: str, text: str) -> tuple[str, list[str], str] | None:
+    """A tool that parses a file without running it: (file name, command, what it proves)."""
+    if language is languages.NODE and shutil.which("node"):
+        if suffix in (".ts", ".mts", ".cts"):
+            script = (
+                "const m=require('module'),fs=require('fs');"
+                "if(typeof m.stripTypeScriptTypes!=='function')process.exit(42);"
+                "m.stripTypeScriptTypes(fs.readFileSync('draft.ts','utf8'),{mode:'transform'})"
+            )
+            return "draft.ts", ["node", "--no-warnings", "-e", script], "Node.js parsed it."
+        if suffix != ".tsx" and suffix != ".jsx":
+            name = "draft.mjs" if re.search(r"^\s*(?:import|export)\b", text, re.M) else "draft.cjs"
+            return name, ["node", "--check", name], "Node.js parsed it."
+    if language is languages.GO and shutil.which("gofmt"):
+        return "draft.go", ["gofmt", "-e", "-l", "draft.go"], "gofmt parsed it."
+    if language is languages.JAVA and shutil.which("javac"):
+        return "Draft.java", ["javac", "-proc:none", "-XDshould-stop.ifNoError=PARSE", "-XDshould-stop.ifError=PARSE", "Draft.java"], "The Java compiler parsed it."
+    if language is languages.RUST and shutil.which("rustfmt"):
+        return "draft.rs", ["rustfmt", "--edition", "2021", "--emit", "stdout", "draft.rs"], "rustfmt parsed it."
+    if language is languages.PHP and shutil.which("php"):
+        return "draft.php", ["php", "-l", "draft.php"], "PHP parsed it."
+    if language is languages.RUBY and shutil.which("ruby"):
+        return "draft.rb", ["ruby", "-c", "draft.rb"], "Ruby parsed it."
+    return None
+
+
+def _unbalanced(text: str) -> int:
+    bare = STRIP.sub("", text)
+    return sum(abs(bare.count(a) - bare.count(b)) for a, b in ("()", "[]", "{}"))
+
+
+def check_syntax(path: str, before: str, after: str) -> Check:
+    language = languages.of(path)
+    name = "It is a valid file" if language is languages.CONFIG else f"It is valid {language.name}"
+    if not after.strip():
+        return Check(name, False, "The draft is empty.")
+    suffix = PurePosixPath(path).suffix.lower()
+    try:
+        if suffix == ".json":
+            json.loads(after)
+        elif suffix == ".toml":
+            tomllib.loads(after)
+        elif suffix in (".xml", ".csproj"):
+            ElementTree.fromstring(after)
+        if suffix in (".json", ".toml", ".xml", ".csproj"):
+            return Check(name, True, "Parsed without errors.")
+    except (ValueError, ElementTree.ParseError) as error:
+        return Check(name, False, str(error))
+    tool = _parser(language, suffix, after)
+    if tool:
+        with tempfile.TemporaryDirectory(prefix="pqshift-", ignore_cleanup_errors=True) as folder:
+            file, command, proof = tool
+            (Path(folder) / file).write_bytes(after.encode("utf-8"))
+            try:
+                code, output = _run([shutil.which(command[0]) or command[0], *command[1:]], folder)
+                if not (language is languages.NODE and suffix in (".ts", ".mts", ".cts") and code == 42):
+                    return Check(name, code == 0, proof if code == 0 else output[-1500:])
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if _unbalanced(after) > _unbalanced(before):
+        return Check(name, False, "The brackets don't match up.")
+    return Check(name, True, "The brackets match. It has not been compiled, so compile it before release.")
+
+
+def _public(language: languages.Language, text: str) -> dict[str, set[str]]:
+    """Names other files can use, with their parameters written without spaces."""
+    text = re.sub(r"/\*.*?\*/|(?<!:)//[^\n]*", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+    found: dict[str, set[str]] = {}
+    for match in re.finditer(language.public, text, re.M) if language.public else []:
+        if codeview.COMMENT_LINE.match(match[0].lstrip("\n")):
+            continue
+        name = next(group for group in match.groups() if group)
+        end, depth = match.end(), 0
+        opened = text.find("(", match.start(match.lastindex))
+        parameters = ""
+        gap = text[match.end(match.lastindex) : opened] if opened != -1 else ""
+        if opened != -1 and not any(ch in gap for ch in "{};=") and "\n\n" not in gap:
+            for end in range(opened, min(len(text), opened + 4000)):
+                depth += {"(": 1, ")": -1}.get(text[end], 0)
+                if depth == 0:
+                    parameters = re.sub(r"//[^\n]*|\s+|,(?=\s*\))", "", text[opened : end + 1])
+                    break
+        found.setdefault(name, set()).add(parameters)
+    return found
+
+
+def check_interface(path: str, before: str, after: str) -> Check:
+    name = "Other code can still call it"
+    language = languages.of(path)
+    old, new = _public(language, before), _public(language, after)
+    gone = [key for key in old if key not in new]
+    changed = [key for key in old if key in new and not old[key] <= new[key]]
+    if gone or changed:
+        return Check(name, False, "; ".join(filter(None, (
+            "Removed: " + ", ".join(gone) if gone else "", "Changed parameters: " + ", ".join(changed) if changed else "",
+        ))))
+    return Check(name, True, f"All {len(old)} public names keep the same parameters.")
+
+
+def check_safe(path: str, before: str, after: str) -> Check:
+    name = "No unexpected calls"
+    pattern = languages.of(path).risky
+    if not pattern:
+        return Check(name, True, "Nothing to compare.")
+    clean_before = _strip_comments(before)
+    clean_after = _strip_comments(after)
+    known = {" ".join(m[0].split()) for m in re.finditer(pattern, clean_before, re.M)}
+    added = [m for m in re.finditer(pattern, clean_after, re.M) if " ".join(m[0].split()) not in known]
+    if added:
+        return Check(name, False, "; ".join(f"adds {m[0].strip()[:80]} on line {clean_after.count(chr(10), 0, m.start()) + 1}" for m in added[:5]))
+    return Check(name, True, "It adds no calls that run programs, load code or open files.")
+
+
+def check_replacement(site: Site, after: str) -> Check:
+    """The approved algorithms must be in real code, and old ones may only read old records."""
+    name = "RSA and ECC no longer protect new data"
+    code = _strip_comments(after)
+    problems = []
+    if site.harvestable and not KEM.search(code):
+        problems.append("the code never uses ML-KEM")
+    if codeview.SIGNS in site.roles and not DSA.search(code):
+        problems.append("the code never uses ML-DSA")
+    if weak := WEAKER.search(code):
+        problems.append(f"{weak[0]} is weaker than the approved sizes")
+    lines = after.splitlines()
+    for number, line in enumerate(lines, 1):
+        if (made := CREATES.search(_strip_comments(line))) and codeview.in_legacy(lines, number):
+            problems.append(f"line {number} calls {made[0].rstrip('(,) ')} in legacy code, which may only decrypt or verify")
+    if problems:
+        return Check(name, False, "; ".join(problems))
+    used = [label for label, pattern in (("ML-KEM", KEM), ("ML-DSA", DSA)) if pattern.search(code)]
+    return Check(name, True, f"New data uses {' and '.join(used)}.")
+
+
+def check_setting(site: Site, before: str, after: str) -> Check:
+    name = "The setting turns on post-quantum protection"
+    if before.strip() == after.strip():
+        return Check(name, False, "The draft changes nothing.")
+    verdicts = platform.read_file(site.path, after)
+    old = [r for r in verdicts if r.verdict == platform.OLD]
+    if old:
+        return Check(name, False, old[0].message)
+    runtime_ok = ""
+    if any(f.rule.startswith("runtime-") for f in site.findings):
+        good = [r for r in verdicts if r.verdict == platform.OK]
+        if not good:
+            return Check(name, False, "The version is still not one that turns on hybrid key exchange.")
+        runtime_ok = good[0].message
+    try:
+        left = scan_text(site.path, after)
+    except ScanError as error:
+        return Check(name, False, str(error))
+    if left:
+        return Check(name, False, "; ".join(f"line {f.line}: {f.message}" for f in left[:4]))
+    if runtime_ok:
+        return Check(name, True, runtime_ok)
+    if rules.PQC_NAME.search(_strip_comments(after)) and not rules.PQC_NAME.search(_strip_comments(before)):
+        return Check(name, True, "It now names a post-quantum algorithm.")
+    return Check(name, True, "No findings left in this file.")
+
+
+def check_build_files(edits: list[Edit]) -> Check:
+    """A build file can pull in any code, so only version changes and known crypto libraries pass."""
+    name = "Build files only gain known crypto libraries"
+
+    def shape(line: str) -> str:
+        return re.sub(r"[\d.,\s\"'v]+", "", line)
+
+    problems = []
+    for edit in edits:
+        old = [line.strip() for line in edit.before.splitlines()]
+        shapes = {shape(line) for line in old}
+        for line in (line.strip() for line in edit.after.splitlines()):
+            if line in old:
+                continue
+            no_comment = _strip_comments(line).strip()
+            new_unsafe = bool(BUILD_UNSAFE.search(no_comment))
+            if not new_unsafe and (LAYOUT.match(line) or CRYPTO_LIBRARY.search(no_comment) or shape(line) in shapes):
+                continue
+            problems.append(f"{edit.path} gains `{line[:100]}`")
+    if problems:
+        return Check(name, False, "; ".join(problems[:5]))
+    return Check(name, True, "Changed: " + ", ".join(edit.path for edit in edits) + ".")
