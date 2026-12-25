@@ -5,12 +5,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pqshift import checks, languages
+from pqshift.ai import AIError, Ask, Question
 from pqshift.checks import Check, Edit
-from pqshift.claude import Ask, ClaudeError, Question
 from pqshift.config import Asset, Policy, Project
 from pqshift.scanner import Site
 
-MODEL = "claude-opus-5-6"
 MAX_ATTEMPTS = 3
 MAX_RELATED = 60_000
 
@@ -143,7 +142,7 @@ def _validate(reply) -> dict:
         and all(isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("path", "find", "replace")) for e in reply.get("build_edits", []))
     )
     if not valid:
-        raise DraftError("Claude's reply was missing part of the draft.")
+        raise DraftError("The AI reply was missing part of the draft.")
     return reply
 
 
@@ -283,13 +282,12 @@ def write_draft(
                 build[path] = text
     first_notes = [f"A reviewer rejected the last draft: {rejected_because}"] if rejected_because else []
     notes, failures = list(first_notes), []
-    chosen_model = model or MODEL
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        progress(f"Claude is writing draft {attempt} of up to {MAX_ATTEMPTS}")
-        question = Question(system_for(site.path), build_prompt(project, site, source.removeprefix("\ufeff"), notes, build), SCHEMA, chosen_model)
+        progress(f"Writing draft {attempt} of up to {MAX_ATTEMPTS}")
+        question = Question(system_for(site.path), build_prompt(project, site, source.removeprefix("\ufeff"), notes, build), SCHEMA, model=model, effort="high", tier="strong")
         try:
             reply = _validate(ask(question))
-        except ClaudeError as error:
+        except AIError as error:
             raise DraftError(str(error)) from error
         code = reply["code"].replace("\r\n", "\n").rstrip() + "\n"
         progress(f"Checking draft {attempt}")

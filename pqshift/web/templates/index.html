@@ -19,7 +19,8 @@
   <p id="notice" class="notice" role="alert" hidden></p>
   <section id="start" class="start" hidden>
     <h2>Is this project ready for quantum computers?</h2>
-    <p>Paste a GitHub link or a folder path. pqshift finds the encryption a quantum computer could break, ranks what to fix first, and has Claude draft the changes. Nothing changes until you approve it.</p>
+    <p>Paste a GitHub link or a folder path. pqshift finds the encryption a quantum computer could break, ranks what to fix first, and drafts the changes with AI. Nothing changes until you approve it.</p>
+    <p id="ai-start" class="soft" hidden></p>
     <p><button type="button" class="act quiet" data-target="https://github.com/JiRaska/open-bank-oss">Try open-bank-oss</button>
     {% if sample %}<button type="button" class="act quiet" data-target="{{ sample }}">Try the sample bank</button>{% endif %}</p>
   </section>

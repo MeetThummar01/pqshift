@@ -73,7 +73,7 @@ def write(project: Project, ranked: list[Ranked], report: Report, note: str = ""
         out += [f"- {_code(f.file)}, line {f.line}: {_plain(f.message)}" for f in report.done[:15]]
         out += ([f"- and {len(report.done) - 15} more files"] if len(report.done) > 15 else []) + [""]
     if report.leave:
-        out += ["## No change needed, according to Claude", "", "Check these if you disagree.", ""]
+        out += ["## No change needed, according to AI", "", "Check these if you disagree.", ""]
         out += [f"- {_code(s.path)}: {_plain(s.step)}" for s in report.leave[:30]] + [""]
     aside = []
     if report.not_live:

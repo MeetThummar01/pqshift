@@ -9,24 +9,16 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+
+from pqshift.ai import AIError, Ask, Question, choose as _choose
 
 
-class ClaudeError(Exception):
-    pass
+ClaudeError = AIError
+DEFAULT_MODELS = {"fast": "claude-sonnet-5-6", "strong": "claude-opus-5-6"}
 
 
-@dataclass(frozen=True)
-class Question:
-    system: str
-    prompt: str
-    schema: dict
-    model: str
-    effort: str = "high"
-
-
-Ask = Callable[[Question], dict]
+def _model_for(question: Question) -> str:
+    return question.model or DEFAULT_MODELS.get(question.tier, "claude-opus-5-6")
 
 
 def ask_api(question: Question) -> dict:
@@ -46,8 +38,9 @@ def ask_api(question: Question) -> dict:
         ) as stream:
             return stream.get_final_message()
 
-    models = [question.model]
-    if question.model == "claude-opus-5-6" and os.environ.get("PQSHIFT_NO_FALLBACK") != "1":
+    base_model = _model_for(question)
+    models = [base_model]
+    if base_model == "claude-opus-5-6" and os.environ.get("PQSHIFT_NO_FALLBACK") != "1":
         models.append("claude-sonnet-5-6")
     reply = None
     for idx, model in enumerate(models):
@@ -81,7 +74,7 @@ def ask_api(question: Question) -> dict:
 def ask_claude_code(question: Question) -> dict:
     """Use the Claude Code CLI and its existing login, with every tool turned off."""
     command = [
-        shutil.which("claude") or "claude", "-p", "--model", question.model, "--effort", question.effort,
+        shutil.which("claude") or "claude", "-p", "--model", _model_for(question), "--effort", question.effort,
         "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
         "--no-session-persistence", "--system-prompt", question.system,
         "--output-format", "json", "--json-schema", json.dumps(question.schema),
@@ -106,13 +99,5 @@ def ask_claude_code(question: Question) -> dict:
 
 
 def choose(name: str = "auto") -> tuple[str, Ask | None]:
-    """Pick how to reach Claude: `api`, `claude-code`, `off`, or whichever is set up."""
-    if name == "auto":
-        if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-            name = "api"
-        else:
-            name = "claude-code" if shutil.which("claude") else "off"
-    sources = {"api": ("Claude API", ask_api), "claude-code": ("Claude Code login", ask_claude_code), "off": ("no AI", None)}
-    if name not in sources:
-        raise ClaudeError(f"Unknown AI source {name!r}. Use auto, api, claude-code or off.")
-    return sources[name]
+    """Compatibility wrapper forwarding to pqshift.ai.choose."""
+    return _choose(name)

@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from pqshift import claude, cli, config, drafter, languages, plan, ranking, target, triage, workspace
+from pqshift import ai, claude, cli, config, drafter, languages, plan, ranking, target, triage, workspace
 from pqshift.scanner import Finding, Report, Site
 
 from conftest import RSA_VAULT, reply
@@ -140,7 +140,8 @@ def test_cli_rejects_typo_subcommand_and_handles_partial_top_failures(project, c
             raise claude.ClaudeError("rate limit")
         return reply("def broken(:")
 
-    monkeypatch.setattr(claude, "choose", lambda name="auto": ("test", flaky_ask))
+    st = ai.AIStatus("test", "Test AI", True, True)
+    monkeypatch.setattr(ai, "resolve", lambda name="auto": (st, "test", flaky_ask))
     code = cli.main(["draft", str(project.root), "app/vault.py", "app/second.py"])
     assert code == 1
     out = capsys.readouterr().out

@@ -1,6 +1,6 @@
 const token = document.querySelector('meta[name="token"]').content;
 const byId = (id) => document.getElementById(id);
-let state = { project: null, items: [], log: [], jobs: {}, aside: [], opening: {} };
+let state = { project: null, ai: null, ai_login: {}, items: [], log: [], jobs: {}, aside: [], opening: {} };
 let selected = decodeURIComponent(location.hash.slice(1)) || null;
 let polling = null;
 
@@ -47,15 +47,59 @@ async function refresh() {
 
 const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "done" };
 
+function renderAiBanner(container) {
+  const ai = state.ai;
+  if (!ai) { container.hidden = true; return; }
+  container.hidden = false;
+  if (state.ai_login?.running || ai.login_running) {
+    container.replaceChildren("Waiting for Google sign-in in your browser...");
+    return;
+  }
+  if (ai.provider === "antigravity" && !ai.installed) {
+    container.replaceChildren(
+      "Antigravity CLI is not installed. ",
+      h("a", { href: "https://antigravity.google", target: "_blank", rel: "noopener" }, "Install from antigravity.google"),
+      " to draft changes with your Google Account.",
+    );
+    return;
+  }
+  if (ai.provider === "antigravity" && !ai.logged_in) {
+    const btn = h("button", { type: "button", className: "act quiet", style: "margin-right:10px" }, "Sign in with Google");
+    btn.onclick = startGoogleLogin;
+    container.replaceChildren(btn, "Sign in with your Google Account to turn on AI triage and drafting.");
+    return;
+  }
+  if (ai.logged_in) {
+    const who = ai.account ? `${ai.label} (${ai.account})` : ai.label;
+    container.replaceChildren(`AI ready: ${who}.`);
+    return;
+  }
+  container.hidden = true;
+}
+
+async function startGoogleLogin() {
+  notify();
+  try {
+    state.ai_login = await call("/api/ai/login", {});
+  } catch (error) {
+    notify(error.message);
+  }
+  render();
+  watchJobs();
+}
+
 function render() {
   const busy = state.opening.running;
   byId("start").hidden = busy || Boolean(state.project);
+  renderAiBanner(byId("ai-start"));
   byId("working").hidden = !busy;
   byId("working").textContent = busy ? `${state.opening.message}` : "";
   byId("result").hidden = busy || !state.project;
   byId("project").textContent = busy ? "" : state.project ?? "";
   document.title = state.project && !busy ? `${state.project} | pqshift` : "pqshift";
   if (state.opening.error) notify(state.opening.error);
+  const loginError = state.ai_login?.error || state.ai?.login_error;
+  if (loginError) notify(loginError);
   if (busy || !state.project) return;
   const done = state.items.filter((i) => i.upgraded).length;
   byId("headline").textContent = state.headline + (done ? ` ${done} upgraded.` : "");
@@ -73,7 +117,7 @@ function render() {
 }
 
 function status(item) {
-  if (state.jobs[item.path]?.running) return "Claude is drafting";
+  if (state.jobs[item.path]?.running) return "AI is drafting";
   if (item.upgraded) return "";
   if (item.draft?.status === "ready") return "draft ready to review";
   if (item.draft?.status === "failed") return "draft failed its checks";
@@ -126,8 +170,20 @@ function draftSection(item) {
   if (!active) {
     if (draft?.status === "rejected") out.push(h("p", {}, `${draft.reviewer} rejected the last draft: ${draft.reason}`));
     if (!item.draftable) return item.upgraded ? [] : [...out, h("p", {}, "This one needs a person. Follow the step above.")];
-    if (!state.can_draft) return [...out, h("p", {}, "Drafting needs Claude. Log in with Claude Code or set ANTHROPIC_API_KEY, then start pqshift again.")];
-    return [...out, h("p", { style: "margin-bottom:12px" }, "Claude writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
+    if (!state.can_draft) {
+      const box = h("p", {});
+      if (state.ai?.provider === "antigravity" && state.ai.installed && !state.ai.logged_in) {
+        const btn = h("button", { type: "button", className: "act" }, "Sign in with Google");
+        btn.onclick = startGoogleLogin;
+        return [...out, h("p", { style: "margin-bottom:12px" }, "Sign in with your Google Account via Antigravity to draft replacements."), btn];
+      }
+      if (state.ai?.provider === "antigravity" && !state.ai.installed) {
+        box.append("Drafting needs the Antigravity CLI. ", h("a", { href: "https://antigravity.google", target: "_blank", rel: "noopener" }, "Install from antigravity.google"), ", or configure Claude.");
+        return [...out, box];
+      }
+      return [...out, h("p", {}, state.ai?.message || "Drafting needs Antigravity (agy login) or Claude.")];
+    }
+    return [...out, h("p", { style: "margin-bottom:12px" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
   }
 
   out.push(h("p", {}, draft.summary));
@@ -231,12 +287,13 @@ function renderLog() {
 // While a scan or a draft runs, update its progress line. Redraw fully only when one ends,
 // so typing in another file's form is never interrupted for long.
 function watchJobs() {
-  const running = (s) => s.opening.running || Object.values(s.jobs).some((j) => j.running);
+  const running = (s) => s.opening.running || s.ai_login?.running || s.ai?.login_running || Object.values(s.jobs).some((j) => j.running);
   if (polling || !running(state)) return;
   polling = setInterval(async () => {
     let now;
     try { now = await call("/api/jobs"); } catch { return; }
-    const ended = (state.opening.running && !now.opening.running) || Object.keys(now.jobs).some((p) => state.jobs[p]?.running && !now.jobs[p].running);
+    const wasLogin = state.ai_login?.running || state.ai?.login_running;
+    const ended = (state.opening.running && !now.opening.running) || (wasLogin && !now.ai_login?.running) || Object.keys(now.jobs).some((p) => state.jobs[p]?.running && !now.jobs[p].running);
     Object.assign(state, now);
     if (state.opening.running) byId("working").textContent = state.opening.message;
     const line = byId("progress");
@@ -246,6 +303,7 @@ function watchJobs() {
       polling = null;
       const typing = byId("detail").contains(document.activeElement) && document.activeElement.tagName === "INPUT";
       if (typing) {
+        if (now.ai_login?.error) notify(now.ai_login.error);
         const fresh = await call("/api/state").catch(() => null);
         if (fresh) { state = fresh; byId("queue").replaceChildren(...state.items.map(queueRow)); renderLog(); }
         watchJobs();

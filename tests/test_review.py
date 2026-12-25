@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from pqshift import claude, cli, drafter, review, scanner
+from pqshift import ai, cli, drafter, review, scanner
 from pqshift.web import app as web
 
 from conftest import PQC_VAULT, RSA_VAULT, reply
@@ -121,7 +121,8 @@ def test_the_page_drafts_rejects_and_approves(project, monkeypatch):
             }
         return reply(PQC_VAULT)
 
-    monkeypatch.setattr(claude, "choose", lambda name="auto": ("test", ask))
+    st = ai.AIStatus("test", "Test AI", True, True)
+    monkeypatch.setattr(ai, "resolve", lambda name="auto": (st, "test", ask))
     app = web.create_app()
     client = app.test_client()
     headers = {"X-Pqshift-Token": app.config["TOKEN"]}

@@ -1,15 +1,15 @@
-"""Finds quantum-vulnerable encryption in a project, says what to fix first, and drafts the fixes with Claude."""
+"""Finds quantum-vulnerable encryption in a project, says what to fix first, and drafts the fixes with AI."""
 
 import argparse
 import difflib
 import sys
 from pathlib import Path
 
-from pqshift import plan, review, target
+from pqshift import antigravity, plan, review, target
 from pqshift.workspace import ERRORS, Workspace
 
-COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset")
-AI = ["auto", "api", "claude-code", "off"]
+COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "login")
+AI = ["auto", "antigravity", "agy", "api", "claude-code", "off"]
 
 
 def _looks_like_target(arg: str) -> bool:
@@ -63,8 +63,8 @@ def _parser() -> argparse.ArgumentParser:
         return command
 
     def add_ai(command) -> None:
-        command.add_argument("--ai", default="auto", choices=AI, help="how to reach Claude (default: whichever is set up)")
-        command.add_argument("--model", default="", help="Claude model name override (default: built-in selection)")
+        command.add_argument("--ai", default="auto", choices=AI, help="AI provider (default: Antigravity Google login if installed, else Claude)")
+        command.add_argument("--model", default="", help="Model override (default: built-in selection)")
 
     web = add("web", "scan a project and open the review page (the default)", needs_target=False)
     web.add_argument("--port", type=int, default=8420)
@@ -74,7 +74,7 @@ def _parser() -> argparse.ArgumentParser:
     written = add("plan", "write the upgrade plan as Markdown")
     written.add_argument("-o", "--output", type=Path, help="file to write (default: print it)")
     add_ai(written)
-    draft = add("draft", "have Claude draft replacements and check them")
+    draft = add("draft", "have AI draft replacements and check them")
     draft.add_argument("files", nargs="*", help="files from the scan, such as bank/kyc.py")
     draft.add_argument("--top", type=int, default=0, metavar="N", help="draft the N most urgent files")
     draft.add_argument("--run-tests", action="store_true", default=None, help="also run the project's tests, which runs its code on this computer")
@@ -90,6 +90,8 @@ def _parser() -> argparse.ArgumentParser:
     add("diff", "print the git diff of approved changes")
     reset = add("reset", "discard approved edits in a cached GitHub clone and sync upstream")
     reset.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    sign_in = commands.add_parser("login", help="sign in with your Google Account via Antigravity", description="Sign in with your Google Account via Antigravity.")
+    sign_in.add_argument("--no-browser", action="store_true", help="use terminal code flow instead of opening a browser")
     return parser
 
 
@@ -98,6 +100,10 @@ def _say(message: str) -> None:
 
 
 def _run(args) -> int:
+    if args.command == "login":
+        st = antigravity.login(no_browser=args.no_browser)
+        print(f"Signed in with Antigravity ({st.account})." if st.account else "Signed in with Antigravity.")
+        return 0
     if args.command == "web":
         from pqshift.web.app import serve
 
@@ -149,7 +155,7 @@ def _scan(space: Workspace, args) -> int:
     for reason, paths in plan.groups(report.waiting):
         print(f"\nWaiting for others, {len(paths)} files such as {paths[0]}\n               {reason}")
     if report.leave:
-        print(f"\nNo change needed in {len(report.leave)} files, according to Claude.")
+        print(f"\nNo change needed in {len(report.leave)} files, according to AI.")
     if space.note:
         print(f"\n{space.note}")
     return 0

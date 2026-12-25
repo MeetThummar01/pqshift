@@ -11,11 +11,10 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from pqshift import languages, ranking, rules
-from pqshift.claude import Ask, ClaudeError, Question
+from pqshift.ai import AIError, Ask, Question
 from pqshift.config import EXPOSURES, SENSITIVITIES, Asset, Project
 from pqshift.scanner import Report, Site
 
-MODEL = "claude-sonnet-5-6"
 BATCH = 8
 PARALLEL = 4
 MAX_FILES = 120  # the rest keep a guess from their name
@@ -127,8 +126,10 @@ def describe(
     ask: Ask | None,
     progress: Callable[[str], None] = lambda message: None,
     model: str = "",
+    ai_name: str = "",
+    lock=None,
 ) -> str:
-    """Fill in what each site protects and what to do. Returns a note if Claude could not be used."""
+    """Fill in what each site protects and what to do. Returns a note if AI could not be used."""
     for site in report.sites:
         if site.path not in project.assets and site.path not in project.guesses and (guess := _guess(site)):
             project.guesses[site.path] = guess
@@ -140,20 +141,20 @@ def describe(
         by_risk = {item.site.path: item.score for item in ranking.rank(project, unread)}
         unread.sort(key=lambda s: (-by_risk.get(s.path, 0), not s.harvestable, s.path))
     unread, left = unread[:MAX_FILES], len(unread) - MAX_FILES
-    chosen_model = model or MODEL
     cache_file = project.state_dir / "read.json"
     cache = _load(cache_file)
     asked = {site.path: _question(project, site) for site in unread}
-    keys = {path: hashlib.sha256((chosen_model + SYSTEM + text).encode()).hexdigest() for path, text in asked.items()}
+    cache_salt = f"{ai_name}:{model}"
+    keys = {path: hashlib.sha256((cache_salt + SYSTEM + text).encode()).hexdigest() for path, text in asked.items()}
     todo = [site for site in unread if keys[site.path] not in cache]
     batches = [todo[i : i + BATCH] for i in range(0, len(todo), BATCH)]
     problems, finished = [], 0
     if batches:
-        progress(f"Claude is reading {len(todo)} files")
+        progress(f"AI is reading {len(todo)} files")
 
     def work(batch: list[Site]) -> dict[str, dict]:
         prompt = f"Project: {project.name}\n\n" + "\n\n".join(asked[site.path] for site in batch)
-        reply = ask(Question(SYSTEM, prompt, SCHEMA, chosen_model, "medium"))
+        reply = ask(Question(SYSTEM, prompt, SCHEMA, model=model, effort="medium", tier="fast"))
         entries = reply.get("files") if isinstance(reply, dict) else None
         wanted = {site.path for site in batch}
         return {e["path"]: e for e in entries or [] if _valid(e) and e["path"] in wanted}
@@ -163,19 +164,25 @@ def describe(
             try:
                 for path, entry in future.result().items():
                     cache[keys[path]] = entry
-            except ClaudeError as error:
+            except AIError as error:
                 problems.append(str(error))
             finished += len(batch)
-            progress(f"Claude has read {finished} of {len(todo)} files")
+            progress(f"AI has read {finished} of {len(todo)} files")
     if batches:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(cache, indent=1), encoding="utf-8")
-    for site in unread:
-        if keys[site.path] in cache:
-            _apply(project, report, site, cache[keys[site.path]])
+    if lock:
+        with lock:
+            for site in unread:
+                if keys[site.path] in cache and site in report.sites:
+                    _apply(project, report, site, cache[keys[site.path]])
+    else:
+        for site in unread:
+            if keys[site.path] in cache:
+                _apply(project, report, site, cache[keys[site.path]])
     if problems:
-        return f"Claude could not read every file, so some entries are guesses: {problems[0]}"
-    return f"Claude read the first {MAX_FILES} files. The other {left} have guesses from their names." if left > 0 else ""
+        return f"AI could not read every file, so some entries are guesses: {problems[0]}"
+    return f"AI read the first {MAX_FILES} files. The other {left} have guesses from their names." if left > 0 else ""
 
 
 def _load(path) -> dict:
@@ -202,7 +209,7 @@ def _apply(project: Project, report: Report, site: Site, entry: dict) -> None:
     clean = {k: entry[k].strip().rstrip(".") for k in ("protects", "waiting_on")}
     project.guesses[site.path] = Asset(
         site.path, clean["protects"] or site.path, entry["sensitivity"], entry["protect_years"], entry["exposure"],
-        entry["stored"], "Unassigned", source="according to Claude",
+        entry["stored"], "Unassigned", source="according to AI",
     )
     site.step = entry["step"].strip() or site.step
     site.action = ACTIONS[entry["action"]]

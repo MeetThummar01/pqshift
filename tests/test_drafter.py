@@ -53,7 +53,7 @@ def fake_api(monkeypatch):
             seen["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             events = [
                 {"type": "message_start", "message": {
-                    "id": "msg_1", "type": "message", "role": "assistant", "model": drafter.MODEL, "content": [],
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [],
                     "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}},
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
                 {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": seen["text"]}},
@@ -80,7 +80,7 @@ def fake_api(monkeypatch):
 
 def test_the_api_request_and_reply(fake_api):
     fake_api |= {"text": json.dumps(reply("x = 1")), "stop": "end_turn"}
-    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, drafter.MODEL)
+    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, "claude-opus-5-6")
     assert claude.ask_api(q)["code"] == "x = 1"
     body = fake_api["body"]
     assert body["model"] == "claude-opus-5-6"
@@ -91,6 +91,6 @@ def test_the_api_request_and_reply(fake_api):
 @pytest.mark.parametrize("text, stop", [("{}", "end_turn"), ("not json", "end_turn"), ("", "refusal"), ("{", "max_tokens")])
 def test_unusable_api_replies_become_clear_errors(fake_api, text, stop):
     fake_api |= {"text": text, "stop": stop}
-    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, drafter.MODEL)
+    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, "claude-opus-5-6")
     with pytest.raises((claude.ClaudeError, drafter.DraftError)):
         drafter._validate(claude.ask_api(q))

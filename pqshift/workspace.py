@@ -4,10 +4,10 @@ import os
 import threading
 from collections.abc import Callable
 
-from pqshift import checks, claude, drafter, plan, ranking, review, scanner, target, triage
+from pqshift import ai as ai_mod, checks, drafter, plan, ranking, review, scanner, target, triage
 
 ERRORS = (
-    target.TargetError, claude.ClaudeError, scanner.ScanError, drafter.DraftError, review.ReviewError, target.config.ConfigError,
+    target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, target.config.ConfigError,
 )
 Progress = Callable[[str], None]
 
@@ -19,12 +19,36 @@ def quiet(message: str) -> None:
 class Workspace:
     def __init__(self, where: str, ai: str = "auto", run_tests: bool | None = None, progress: Progress = quiet, model: str = ""):
         self._lock = threading.RLock()
+        self.ai_mode = ai
         self.model = model or os.environ.get("PQSHIFT_MODEL", "")
-        self.ai_name, self.ask = claude.choose(ai)
+        self.ai_status, self.ai_name, self.ask = ai_mod.resolve(ai)
         self.project = target.open_project(where, run_tests, progress)
         self.reviews = review.Reviews(self.project)
         self.report = scanner.survey(self.project, progress)
-        self.note = triage.describe(self.project, self.report, self.ask, progress, model=self.model)
+        self.note = triage.describe(self.project, self.report, self.ask, progress, model=self.model, ai_name=self.ai_name)
+        if not self.ask and self.ai_status.provider == "antigravity" and self.ai_status.message and not self.note:
+            self.note = self.ai_status.message
+
+    def refresh_ai(self, progress: Progress = quiet, status: ai_mod.AIStatus | None = None) -> ai_mod.AIStatus:
+        """Re-check AI credentials (for example after Google login) and triage without blocking state reads."""
+        if status is not None and status.logged_in and status.provider == "antigravity":
+            from pqshift import antigravity
+
+            label = f"Antigravity ({status.account})" if status.account else "Antigravity (Google)"
+            st, name, ask = status, label, antigravity.ask_antigravity
+        else:
+            st, name, ask = ai_mod.resolve(self.ai_mode)
+        with self._lock:
+            self.ai_status, self.ai_name, self.ask = st, name, ask
+            if ask:
+                self.note = ""
+        if ask:
+            note = triage.describe(
+                self.project, self.report, ask, progress, model=self.model, ai_name=name, lock=self._lock,
+            )
+            with self._lock:
+                self.note = note
+        return st
 
     @property
     def ranked(self) -> list[ranking.Ranked]:
@@ -50,9 +74,11 @@ class Workspace:
         raise review.ReviewError(f"The scan found nothing to fix in {path}.")
 
     def draft(self, path: str, run_tests: bool | None = None, progress: Progress = quiet) -> dict:
-        """Have Claude write a replacement, check it and save it for review."""
+        """Have AI write a replacement, check it and save it for review."""
         if not self.ask:
-            raise claude.ClaudeError("Drafting needs Claude. Log in with Claude Code or set ANTHROPIC_API_KEY.")
+            if self.ai_status.installed and not self.ai_status.logged_in:
+                raise ai_mod.AuthRequiredError(self.ai_status.message or "Sign in with Google (`pqshift login`) to draft changes.")
+            raise ai_mod.AIError(self.ai_status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
         site = self.site(path)
         project = self.project if run_tests is None else self.project.with_tests(run_tests)
         before = review.read_source(project, site.path)

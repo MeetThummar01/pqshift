@@ -6,7 +6,7 @@ import webbrowser
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import plan, ranking, review, target
+from pqshift import ai as ai_mod, antigravity, plan, ranking, review, target
 from pqshift.workspace import ERRORS, Workspace
 
 
@@ -17,7 +17,33 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
     spaces: dict[str, Workspace] = {}  # holds the open project under "now"
     opening = {"running": False, "message": "", "error": "", "target": ""}
     jobs: dict[str, dict] = {}
+    ai_login = {"running": False, "error": ""}
+    ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
     lock = threading.RLock()
+
+    def current_ai(refresh: bool = False) -> dict:
+        with lock:
+            now = spaces.get("now")
+            login_snap = dict(ai_login)
+            cached = ai_cached["status"]
+        if now is not None and not refresh:
+            st = now.ai_status
+        elif cached is not None and not refresh:
+            st = cached
+        else:
+            st = ai_mod.status(ai)
+            with lock:
+                ai_cached["status"] = st
+        return {
+            "provider": st.provider,
+            "label": st.label,
+            "installed": st.installed,
+            "logged_in": st.logged_in,
+            "account": st.account,
+            "message": st.message,
+            "login_running": login_snap["running"],
+            "login_error": login_snap["error"],
+        }
 
     def space() -> Workspace:
         with lock:
@@ -29,8 +55,10 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is already running.")
+            if ai_login["running"]:
+                raise review.ReviewError("Google sign-in is still in progress. Finish signing in, then open a project.")
             if any(job["running"] for job in jobs.values()):
-                raise review.ReviewError("Claude is still writing a draft. Wait for it, then open another project.")
+                raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
         threading.Thread(target=_open, args=(link,), daemon=True).start()
 
@@ -44,6 +72,7 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
             with lock:
                 jobs.clear()
                 spaces["now"] = opened
+                ai_cached["status"] = opened.ai_status
         except ERRORS as error:
             with lock:
                 opening["error"] = str(error)
@@ -98,8 +127,9 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
             opening_snap = dict(opening)
             jobs_snap = {k: dict(v) for k, v in jobs.items()}
             now = spaces.get("now")
+        ai_info = current_ai()
         if now is None:
-            return jsonify(project=None, opening=opening_snap, items=[], jobs={}, log=[], log_intact=True)
+            return jsonify(project=None, opening=opening_snap, ai=ai_info, items=[], jobs={}, log=[], log_intact=True)
         with now._lock:
             items, listed = [], set()
             ranked = now.ranked
@@ -112,14 +142,50 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
             entries, intact = now.reviews.history()
             return jsonify(
                 project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
-                can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
+                ai=ai_info, can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
                 log=entries[::-1], log_intact=intact, jobs=jobs_snap,
             )
 
     @app.get("/api/jobs")
     def job_list():
         with lock:
-            return jsonify(jobs={k: dict(v) for k, v in jobs.items()}, opening=dict(opening))
+            return jsonify(jobs={k: dict(v) for k, v in jobs.items()}, opening=dict(opening), ai_login=dict(ai_login))
+
+    @app.get("/api/ai/status")
+    def ai_status():
+        return jsonify(current_ai(refresh=True))
+
+    @app.post("/api/ai/login")
+    def ai_login_start():
+        with lock:
+            if ai_login["running"]:
+                raise review.ReviewError("Google sign-in is already in progress.")
+            ai_login.update(running=True, error="")
+            snap = dict(ai_login)
+        threading.Thread(target=_run_login, daemon=True).start()
+        return jsonify(snap), 202
+
+    def _run_login() -> None:
+        try:
+            st = antigravity.login()
+            with lock:
+                ai_cached["status"] = st
+                ai_login["running"] = False
+                now = spaces.get("now")
+            if now is not None:
+                refreshed = now.refresh_ai(status=st)
+                with lock:
+                    ai_cached["status"] = refreshed
+        except ERRORS as error:
+            with lock:
+                ai_login["error"] = str(error)
+        except Exception:
+            app.logger.exception("Google sign-in failed")
+            with lock:
+                ai_login["error"] = "Google sign-in failed. Check the terminal for details."
+        finally:
+            with lock:
+                ai_login["running"] = False
 
     @app.get("/plan.md")
     def plan_file():
@@ -237,7 +303,7 @@ def _aside(space: Workspace) -> list[dict]:
         {"title": f"Waiting for others ({len(report.waiting)})", "rows": waiting},
         {"title": f"Already post-quantum ({len(report.done)})",
          "rows": [{"text": f.message, "files": [f"{f.file}, line {f.line}"], "count": 1} for f in report.done[:50]]},
-        {"title": f"No change needed, according to Claude ({len(report.leave)})",
+        {"title": f"No change needed, according to AI ({len(report.leave)})",
          "rows": [{"text": s.step, "files": [s.path], "count": 1} for s in report.leave]},
         {"title": f"Other security problems ({len(report.other)})",
          "rows": [{"text": f.message, "files": [f"{f.file}, line {f.line}"], "count": 1} for f in report.other[:50]]},
