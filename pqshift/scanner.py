@@ -89,6 +89,12 @@ class Report:
 
 def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
     """Return qScan's entry point, installing the pinned version the first time."""
+    for prebuilt in (
+        os.environ.get("PQSHIFT_QSCAN_PATH", "").strip(),
+        "/opt/pqshift/qscan/node_modules/@quantakrypto/qscan/dist/cli.js",
+    ):
+        if prebuilt and Path(prebuilt).is_file():
+            return Path(prebuilt)
     lock = (LOCKED / "package-lock.json").read_bytes()
     version = json.loads(lock)["packages"]["node_modules/@quantakrypto/qscan"]["version"]
     folder = home() / f"qscan-{version}"

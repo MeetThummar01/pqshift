@@ -9,6 +9,7 @@ import threading
 from dataclasses import asdict
 from datetime import datetime, timezone
 from difflib import unified_diff
+from pathlib import Path
 
 from pqshift import checks
 from pqshift.checks import Edit
@@ -151,9 +152,12 @@ class Reviews:
                 raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
             self._unchanged(record, "changed while the checks ran")
 
-            for edit in edits:
-                _replace(self.project.root / edit.path, edit.after)
-            _replace(self.project.root / record["path"], record["after"])
+            try:
+                for edit in edits:
+                    _replace(_safe_target(self.project.root, edit.path), edit.after)
+                _replace(_safe_target(self.project.root, record["path"]), record["after"])
+            except OSError as error:
+                raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
             record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
             self._write(record)
             self._log("approved and applied", record, by=reviewer)
@@ -209,6 +213,16 @@ def _named(reviewer: str) -> str:
     if not reviewer:
         raise ReviewError("Enter the reviewer's name.")
     return reviewer
+
+
+def _safe_target(root: Path, rel: str) -> Path:
+    raw = root / rel
+    if raw.is_symlink():
+        raise ReviewError(f"{rel} is a symlink and cannot be written.")
+    resolved = raw.resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise ReviewError(f"{rel} is outside the project.")
+    return resolved
 
 
 def _replace(path, text: str) -> None:

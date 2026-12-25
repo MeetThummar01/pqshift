@@ -20,8 +20,9 @@
   <section id="start" class="start" hidden>
     <h2>Is this project ready for quantum computers?</h2>
     <p>Paste a GitHub link or a folder path. pqshift finds the encryption a quantum computer could break, ranks what to fix first, and drafts the changes with AI. Nothing changes until you approve it.</p>
+    {% if in_docker %}<p class="soft">Running in Docker. Open /workspace for your mounted folder, or paste any GitHub link.</p>{% endif %}
     <p id="ai-start" class="soft" hidden></p>
-    <p><button type="button" class="act quiet" data-target="https://github.com/JiRaska/open-bank-oss">Try open-bank-oss</button>
+    <p>{% if workspace %}<button type="button" class="act" data-target="{{ workspace }}">Open /workspace</button> {% endif %}<button type="button" class="act quiet" data-target="https://github.com/JiRaska/open-bank-oss">Try open-bank-oss</button>
     {% if sample %}<button type="button" class="act quiet" data-target="{{ sample }}">Try the sample bank</button>{% endif %}</p>
   </section>
   <p id="working" class="working" role="status" hidden></p>

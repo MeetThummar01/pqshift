@@ -14,16 +14,29 @@ uv sync
 
 On the first scan, pqshift installs the pinned `@quantakrypto/qscan` package from [pqshift/qscan/package-lock.json](pqshift/qscan/package-lock.json) into `~/.pqshift` using `npm ci --ignore-scripts`.
 
-AI reads flagged files during triage and writes replacement drafts. By default, pqshift uses the official Antigravity CLI (`agy acp` via `agent-client-protocol`) with your Google Account:
-
-1. Install the Antigravity CLI from [antigravity.google](https://antigravity.google).
-2. Sign in with your Google Account:
+AI reads flagged files during triage and writes replacement drafts. By default, pqshift uses the official Antigravity ACP runtime with your Google Account, and downloads the binary from the official ACP registry with SHA-256 verification on first setup if `agy` or T3 Code's cache is not already present:
 
 ```
 uv run pqshift login
 ```
 
-You can also click **Sign in with Google** inside the web review page. If `agy` is not installed, pqshift falls back to Claude when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or Claude Code is configured, or runs scan-only with `--ai off`. You can pick `--ai auto`, `--ai antigravity`, `--ai api`, `--ai claude-code`, or `--ai off`, and override the model with `--model` or `PQSHIFT_MODEL`.
+You can also click **Set up and Sign in with Google** inside the web review page. If you do not want Antigravity, pqshift falls back to Claude when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or Claude Code is configured, or runs scan-only with `--ai off`. You can pick `--ai auto`, `--ai antigravity`, `--ai api`, `--ai claude-code`, or `--ai off`, and override the model with `--model` or `PQSHIFT_MODEL`.
+
+## Run in Docker
+
+Run pqshift inside an isolated, read-only container with `qscan`, Node 24, and the Linux Antigravity CLI pre-installed:
+
+```
+PQSHIFT_WORKSPACE=/path/to/repo docker compose up --build
+```
+
+Open `http://127.0.0.1:8420`, click **Sign in with Google**, follow the Google sign-in link in your desktop browser, and paste the authorization code or callback URL back into the page. The `pqshift-data` volume preserves Google credentials, cloned GitHub repositories, and logs across container rebuilds. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`.
+
+When approving edits on a bind-mounted Linux repository under `/workspace` where your host user ID differs from `1000`, pass matching build arguments so both `/data` and `/workspace` stay writable:
+
+```
+UID=$(id -u) GID=$(id -g) docker compose up --build
+```
 
 ## Use it
 
@@ -37,6 +50,7 @@ uv run pqshift https://github.com/owner/project
 The same workflow runs in a terminal:
 
 ```
+uv run pqshift setup
 uv run pqshift login
 uv run pqshift scan <target>
 uv run pqshift plan <target> -o plan.md

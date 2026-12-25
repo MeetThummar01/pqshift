@@ -1,14 +1,28 @@
 const token = document.querySelector('meta[name="token"]').content;
 const byId = (id) => document.getElementById(id);
-let state = { project: null, ai: null, ai_login: {}, items: [], log: [], jobs: {}, aside: [], opening: {} };
+let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, aside: [], opening: {} };
 let selected = decodeURIComponent(location.hash.slice(1)) || null;
 let polling = null;
+let pollSeq = 0;
+let startLoginKey = "";
+let lastOpeningError = "";
 
 // Builds elements with text nodes only. Code and AI text must never be parsed as HTML.
 function h(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
   node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
   return node;
+}
+
+function safeGoogleUrl(raw) {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || parsed.hostname !== "accounts.google.com") return "";
+    if (parsed.username || parsed.password || parsed.port) return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
 }
 
 async function call(path, body) {
@@ -41,51 +55,180 @@ async function refresh() {
     return;
   }
   if (!state.items.some((i) => i.path === selected)) selected = state.items[0]?.path ?? null;
+  if (state.opening.error && state.opening.error !== lastOpeningError) {
+    lastOpeningError = state.opening.error;
+    notify(state.opening.error);
+  }
   render();
   watchJobs();
 }
 
 const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "done" };
 
+function loginStateKey() {
+  const ai = state.ai || {};
+  const setup = state.ai_setup || {};
+  const login = state.ai_login || {};
+  return [
+    ai.provider, ai.installed, ai.logged_in, ai.account, ai.headless,
+    setup.running, setup.phase, setup.error,
+    login.running, login.phase, login.login_id, login.auth_url, login.code_submitted, login.error,
+  ].join("|");
+}
+
+function buildLoginNodes(compact = false) {
+  const ai = state.ai;
+  if (!ai) return [];
+  const setup = state.ai_setup || {};
+  const login = state.ai_login || {};
+  const statusMsg = (login.running ? login.message : setup.running ? setup.message : "") || "Working...";
+  const errorMsg = login.error || setup.error || "";
+
+  if (login.running && login.phase === "awaiting_code") {
+    const url = safeGoogleUrl(login.auth_url);
+    const linkBtn = url
+      ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer", className: "act", style: "margin-right:8px" }, "Open Google sign-in")
+      : null;
+    const copyBtn = url
+      ? h("button", { type: "button", className: "act quiet", style: "margin-right:8px" }, "Copy link")
+      : null;
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(url);
+          copyBtn.textContent = "Copied";
+        } catch {
+          copyBtn.textContent = "Select link above";
+        }
+      };
+    }
+    const codeInput = h("input", {
+      type: "text",
+      placeholder: "Paste authorization code or callback URL",
+      autocomplete: "off",
+      spellcheck: false,
+      required: true,
+    });
+    codeInput.dataset.role = "login-code";
+    const submitBtn = h("button", { type: "submit", className: "act" }, "Submit code");
+    const cancelBtn = h("button", { type: "button", className: "act quiet" }, "Cancel");
+    cancelBtn.onclick = cancelGoogleLogin;
+    const form = h("form", { style: "margin-top:8px" }, codeInput, submitBtn, cancelBtn);
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      submitGoogleCode(codeInput.value, login.login_id, submitBtn);
+    };
+    const box = [
+      h("span", { className: "login-status" }, login.message || "Open Google sign-in, then paste the code or callback URL."),
+      h("div", { style: "margin-top:8px" }, linkBtn, copyBtn),
+      form,
+    ];
+    if (errorMsg) box.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
+    return box;
+  }
+
+  if (setup.running || login.running || ai.login_running) {
+    const cancelBtn = h("button", { type: "button", className: "act quiet", style: "margin-left:10px" }, "Cancel");
+    cancelBtn.onclick = cancelGoogleLogin;
+    return [h("span", { className: "login-status" }, statusMsg), cancelBtn];
+  }
+
+  if (ai.provider === "antigravity" && !ai.installed) {
+    const btn = h("button", { type: "button", className: "act", style: "margin-right:10px" }, "Set up and Sign in with Google");
+    btn.onclick = () => startGoogleLogin();
+    const nodes = [btn, compact ? "Antigravity will download once and ask you to sign in." : "Sets up Antigravity once and turns on AI drafting."];
+    if (errorMsg) nodes.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
+    return nodes;
+  }
+
+  if (ai.provider === "antigravity" && !ai.logged_in) {
+    const btn = h("button", { type: "button", className: compact ? "act" : "act quiet", style: "margin-right:10px" }, "Sign in with Google");
+    btn.onclick = () => startGoogleLogin();
+    const nodes = [btn];
+    if (!ai.headless) {
+      const codeBtn = h("button", { type: "button", className: "act quiet", style: "margin-right:10px" }, "Use sign-in link");
+      codeBtn.onclick = () => startGoogleLogin(true);
+      nodes.push(codeBtn);
+    }
+    nodes.push(compact ? "Sign in with your Google Account to draft replacements." : "Sign in with your Google Account to turn on AI triage and drafting.");
+    if (errorMsg) nodes.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
+    return nodes;
+  }
+
+  if (ai.logged_in && !compact) {
+    const who = ai.account ? `${ai.label} (${ai.account})` : ai.label;
+    return [`AI ready: ${who}.`];
+  }
+  return [];
+}
+
 function renderAiBanner(container) {
   const ai = state.ai;
   if (!ai) { container.hidden = true; return; }
+  const key = loginStateKey();
+  const nodes = buildLoginNodes(false);
+  if (!nodes.length) {
+    startLoginKey = "";
+    container.hidden = true;
+    return;
+  }
   container.hidden = false;
-  if (state.ai_login?.running || ai.login_running) {
-    container.replaceChildren("Waiting for Google sign-in in your browser...");
+  if (key === startLoginKey) {
+    const line = container.querySelector(".login-status");
+    const msg = (state.ai_login?.running ? state.ai_login.message : state.ai_setup?.running ? state.ai_setup.message : "");
+    if (line && msg) line.textContent = msg;
     return;
   }
-  if (ai.provider === "antigravity" && !ai.installed) {
-    container.replaceChildren(
-      "Antigravity CLI is not installed. ",
-      h("a", { href: "https://antigravity.google", target: "_blank", rel: "noopener" }, "Install from antigravity.google"),
-      " to draft changes with your Google Account.",
-    );
-    return;
-  }
-  if (ai.provider === "antigravity" && !ai.logged_in) {
-    const btn = h("button", { type: "button", className: "act quiet", style: "margin-right:10px" }, "Sign in with Google");
-    btn.onclick = startGoogleLogin;
-    container.replaceChildren(btn, "Sign in with your Google Account to turn on AI triage and drafting.");
-    return;
-  }
-  if (ai.logged_in) {
-    const who = ai.account ? `${ai.label} (${ai.account})` : ai.label;
-    container.replaceChildren(`AI ready: ${who}.`);
-    return;
-  }
-  container.hidden = true;
+  startLoginKey = key;
+  container.replaceChildren(...nodes);
 }
 
-async function startGoogleLogin() {
+async function startGoogleLogin(noBrowser = null) {
   notify();
   try {
-    state.ai_login = await call("/api/ai/login", {});
+    state.ai_login = await call("/api/ai/login", { no_browser: noBrowser, auto_install: true });
   } catch (error) {
     notify(error.message);
   }
+  startLoginKey = "";
   render();
   watchJobs();
+}
+
+async function submitGoogleCode(code, loginId, button) {
+  notify();
+  button.disabled = true;
+  try {
+    state.ai_login = await call("/api/ai/login/code", { code, login_id: loginId || "" });
+  } catch (error) {
+    notify(error.message);
+    button.disabled = false;
+    return;
+  }
+  startLoginKey = "";
+  render();
+  watchJobs();
+}
+
+async function cancelGoogleLogin() {
+  notify();
+  if (polling) {
+    clearInterval(polling);
+    polling = null;
+  }
+  pollSeq += 1;
+  try {
+    state.ai_login = await call("/api/ai/login/cancel", { login_id: state.ai_login?.login_id || "" });
+    state.ai_setup = { ...state.ai_setup, running: false, error: "" };
+    if (state.ai) {
+      state.ai.login_running = false;
+      state.ai.setup_running = false;
+    }
+  } catch (error) {
+    notify(error.message);
+  }
+  startLoginKey = "";
+  await refresh();
 }
 
 function render() {
@@ -97,9 +240,6 @@ function render() {
   byId("result").hidden = busy || !state.project;
   byId("project").textContent = busy ? "" : state.project ?? "";
   document.title = state.project && !busy ? `${state.project} | pqshift` : "pqshift";
-  if (state.opening.error) notify(state.opening.error);
-  const loginError = state.ai_login?.error || state.ai?.login_error;
-  if (loginError) notify(loginError);
   if (busy || !state.project) return;
   const done = state.items.filter((i) => i.upgraded).length;
   byId("headline").textContent = state.headline + (done ? ` ${done} upgraded.` : "");
@@ -134,6 +274,7 @@ function queueRow(item) {
   row.onclick = () => {
     selected = item.path;
     history.replaceState(null, "", `#${encodeURIComponent(selected)}`);
+    state.opening.error = "";
     notify();
     render();
   };
@@ -171,17 +312,11 @@ function draftSection(item) {
     if (draft?.status === "rejected") out.push(h("p", {}, `${draft.reviewer} rejected the last draft: ${draft.reason}`));
     if (!item.draftable) return item.upgraded ? [] : [...out, h("p", {}, "This one needs a person. Follow the step above.")];
     if (!state.can_draft) {
-      const box = h("p", {});
-      if (state.ai?.provider === "antigravity" && state.ai.installed && !state.ai.logged_in) {
-        const btn = h("button", { type: "button", className: "act" }, "Sign in with Google");
-        btn.onclick = startGoogleLogin;
-        return [...out, h("p", { style: "margin-bottom:12px" }, "Sign in with your Google Account via Antigravity to draft replacements."), btn];
+      const loginBox = buildLoginNodes(true);
+      if (state.ai?.provider === "antigravity" && loginBox.length) {
+        return [...out, h("div", { className: "login-box" }, ...loginBox)];
       }
-      if (state.ai?.provider === "antigravity" && !state.ai.installed) {
-        box.append("Drafting needs the Antigravity CLI. ", h("a", { href: "https://antigravity.google", target: "_blank", rel: "noopener" }, "Install from antigravity.google"), ", or configure Claude.");
-        return [...out, box];
-      }
-      return [...out, h("p", {}, state.ai?.message || "Drafting needs Antigravity (agy login) or Claude.")];
+      return [...out, h("p", {}, state.ai?.message || "Drafting needs Antigravity or Claude.")];
     }
     return [...out, h("p", { style: "margin-bottom:12px" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
   }
@@ -284,36 +419,77 @@ function renderLog() {
     h("tr", {}, h("td", {}, when(e.time)), h("td", {}, e.event), h("td", {}, e.path), h("td", {}, e.by), h("td", {}, e.reason || ""))));
 }
 
-// While a scan or a draft runs, update its progress line. Redraw fully only when one ends,
-// so typing in another file's form is never interrupted for long.
+// While a scan or a draft runs, update its progress line. Redraw fully only when a phase shifts or a job ends,
+// so typing in any input field is preserved.
 function watchJobs() {
-  const running = (s) => s.opening.running || s.ai_login?.running || s.ai?.login_running || Object.values(s.jobs).some((j) => j.running);
+  const running = (s) => s.opening.running || s.ai_setup?.running || s.ai_login?.running || s.ai?.login_running || s.ai_triage?.running || Object.values(s.jobs).some((j) => j.running);
   if (polling || !running(state)) return;
+  const seq = ++pollSeq;
   polling = setInterval(async () => {
     let now;
     try { now = await call("/api/jobs"); } catch { return; }
+    if (seq !== pollSeq || !polling) return;
+    const prevKey = loginStateKey();
+    const wasOpening = state.opening.running;
+    const wasSetup = state.ai_setup?.running;
     const wasLogin = state.ai_login?.running || state.ai?.login_running;
-    const ended = (state.opening.running && !now.opening.running) || (wasLogin && !now.ai_login?.running) || Object.keys(now.jobs).some((p) => state.jobs[p]?.running && !now.jobs[p].running);
+    const wasTriage = state.ai_triage?.running;
+    const ended = (wasOpening && !now.opening.running)
+      || (wasSetup && !now.ai_setup?.running)
+      || (wasLogin && !now.ai_login?.running)
+      || (wasTriage && !now.ai_triage?.running)
+      || Object.keys(now.jobs).some((p) => state.jobs[p]?.running && !now.jobs[p].running);
     Object.assign(state, now);
+    const nextKey = loginStateKey();
     if (state.opening.running) byId("working").textContent = state.opening.message;
     const line = byId("progress");
     if (line && now.jobs[selected]) line.textContent = `${now.jobs[selected].message}. This usually takes a minute or two.`;
-    if (ended) {
+    for (const el of document.querySelectorAll(".login-status")) {
+      const msg = now.ai_login?.running ? now.ai_login.message : now.ai_setup?.running ? now.ai_setup.message : "";
+      if (msg) el.textContent = msg;
+    }
+
+    const active = document.activeElement;
+    const typingInDetail = active && byId("detail").contains(active) && active.tagName === "INPUT" && active.dataset.role !== "login-code";
+    const typingInCode = active && active.dataset?.role === "login-code";
+
+    if (ended || !running(now)) {
       clearInterval(polling);
       polling = null;
-      const typing = byId("detail").contains(document.activeElement) && document.activeElement.tagName === "INPUT";
-      if (typing) {
+      pollSeq += 1;
+      if (wasOpening && now.opening.error) {
+        lastOpeningError = now.opening.error;
+        notify(now.opening.error);
+      }
+      if (typingInDetail) {
         if (now.ai_login?.error) notify(now.ai_login.error);
         const fresh = await call("/api/state").catch(() => null);
-        if (fresh) { state = fresh; byId("queue").replaceChildren(...state.items.map(queueRow)); renderLog(); }
+        if (fresh) {
+          state = fresh;
+          renderAiBanner(byId("ai-start"));
+          byId("queue").replaceChildren(...state.items.map(queueRow));
+          renderLog();
+        }
         watchJobs();
-      } else await refresh();
+      } else {
+        await refresh();
+      }
+      return;
+    }
+
+    if (prevKey !== nextKey && !typingInCode) {
+      if (typingInDetail) {
+        renderAiBanner(byId("ai-start"));
+      } else {
+        render();
+      }
     }
   }, 1000);
 }
 
 async function openProject(target) {
   notify();
+  lastOpeningError = "";
   try {
     state.opening = await call("/api/open", { target });
     selected = null;

@@ -1,9 +1,11 @@
 import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 
-from pqshift import ai, cli, drafter, review, scanner
+from pqshift import ai, checks, cli, config, drafter, review, scanner, target
 from pqshift.web import app as web
 
 from conftest import PQC_VAULT, RSA_VAULT, reply
@@ -161,3 +163,57 @@ def test_other_sites_cannot_use_the_page(project):
     assert client.get("/api/state", headers={"Host": "evil.example"}).status_code == 403
     assert client.post("/api/draft", json={"path": "app/vault.py"}).status_code == 403
     assert client.post("/api/draft", json={"path": "app/vault.py"}, headers={"X-Pqshift-Token": "é"}).status_code == 403
+
+
+def test_docker_host_headers_workspace_confinement_and_home_isolation(tmp_path, project, monkeypatch):
+    # Wildcard bind 0.0.0.0 still rejects arbitrary Host headers and cross-site Origin
+    monkeypatch.setenv("PQSHIFT_ALLOW_HOSTS", "devbox.local")
+    app = web.create_app(host="0.0.0.0")
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.get("/", headers={"Host": "127.0.0.1:8420"}).status_code == 200
+    assert client.get("/", headers={"Host": "localhost:8420"}).status_code == 200
+    assert client.get("/", headers={"Host": "[::1]:8420"}).status_code == 200
+    assert client.get("/", headers={"Host": "devbox.local:8420"}).status_code == 200
+    assert client.get("/", headers={"Host": "0.0.0.0:8420"}).status_code == 403
+    assert client.get("/", headers={"Host": "evil.example:8420"}).status_code == 403
+    assert client.post("/api/open", json={"target": "x"}, headers={**headers, "Origin": "https://evil.example"}).status_code == 403
+
+    # CLI web --host and --no-browser forwarding
+    seen = {}
+    monkeypatch.setattr(web, "serve", lambda *a, **kw: seen.update(kw))
+    assert cli.main(["web", "--host", "0.0.0.0", "--no-browser"]) == 0
+    assert seen["host"] == "0.0.0.0" and seen["open_browser"] is False
+
+    # PQSHIFT_WORKSPACE_ROOT confines local folder targets in Docker
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setenv("PQSHIFT_WORKSPACE_ROOT", str(ws_root))
+    with pytest.raises(target.TargetError, match="Only folders under"):
+        target.open_project(str(outside))
+    assert target.open_project(str(ws_root)).root == ws_root.resolve()
+
+    # check_tests isolates HOME / USERPROFILE away from host Google OAuth files
+    secret_home = tmp_path / "real_home"
+    (secret_home / ".gemini").mkdir(parents=True)
+    (secret_home / ".gemini" / "oauth.json").write_text("top-secret")
+    monkeypatch.setenv("HOME", str(secret_home))
+    monkeypatch.setenv("USERPROFILE", str(secret_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(secret_home / ".config"))
+    copy_root = tmp_path / "copy_root" / "project"
+    copy_root.mkdir(parents=True)
+    import sys
+    res = checks.check_tests(copy_root, ".", [sys.executable, "-c", "import os, pathlib; assert not (pathlib.Path.home() / '.gemini' / 'oauth.json').exists()"])
+    assert res.passed is True, res.detail
+
+    # PQSHIFT_STATE_DIR isolates draft/log state outside project root (e.g. :ro workspace)
+    ext_state = tmp_path / "ext_state"
+    monkeypatch.setenv("PQSHIFT_STATE_DIR", str(ext_state))
+    loaded = config.load(project.root)
+    assert loaded.state_dir.is_relative_to(ext_state.resolve())
+
+    # review._safe_target rejects traversal outside project root
+    with pytest.raises(review.ReviewError, match="outside the project"):
+        review._safe_target(project.root, "../outside.py")

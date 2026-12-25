@@ -30,8 +30,8 @@ PQC_CLASSES = {
 }
 # The only environment variables the tests get. API keys and other secrets stay out.
 KEEP_ENV = {
-    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "LANG", "USERPROFILE",
-    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "JAVA_HOME", "GOPATH", "GOCACHE", "GOROOT",
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "JAVA_HOME", "GOPATH", "GOCACHE", "GOROOT",
     "CARGO_HOME", "RUSTUP_HOME", "DOTNET_ROOT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
 }
 
@@ -257,10 +257,31 @@ def test_plan(project: Project, path: str) -> tuple[str, list[str]] | None:
     return languages.test_command(project.root, path)
 
 
+def _isolated_env(work_dir: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k.upper() in KEEP_ENV}
+    # Isolate HOME/XDG/profile dirs so untrusted repo tests cannot read Antigravity OAuth tokens.
+    isolated_home = work_dir / ".test-home"
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    npm_cache = work_dir / ".npm-cache"
+    npm_cache.mkdir(parents=True, exist_ok=True)
+    return env | {
+        "HOME": str(isolated_home),
+        "USERPROFILE": str(isolated_home),
+        "APPDATA": str(isolated_home),
+        "LOCALAPPDATA": str(isolated_home),
+        "XDG_CONFIG_HOME": str(isolated_home / ".config"),
+        "XDG_DATA_HOME": str(isolated_home / ".local" / "share"),
+        "XDG_CACHE_HOME": str(isolated_home / ".cache"),
+        "NPM_CONFIG_CACHE": str(npm_cache),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "CI": "1",
+    }
+
+
 def check_tests(copy: Path, folder: str, command: list[str]) -> Check:
     name = "The project's tests pass"
-    env = {k: v for k, v in os.environ.items() if k.upper() in KEEP_ENV}
-    env |= {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "CI": "1"}
+    env = _isolated_env(copy.parent)
     here = copy / folder
     exe_name = Path(command[0]).name.lower()
     if exe_name.startswith("python"):
@@ -305,10 +326,11 @@ def run_tests(project: Project, path: str, after: str | None = None, edits: tupl
             npm = shutil.which("npm")
             if not npm:
                 return Check(name, False, "npm is needed to install updated Node dependencies.")
+            npm_env = _isolated_env(Path(folder))
             for pkg_dir in sorted(pkg_dirs):
                 res = subprocess.run(
                     [npm, "install", "--ignore-scripts", "--no-audit", "--no-fund"],
-                    cwd=copy / pkg_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT,
+                    cwd=copy / pkg_dir, env=npm_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT,
                 )
                 if res.returncode:
                     return Check(name, False, (res.stderr or res.stdout).strip()[-3000:] or "npm install failed")

@@ -1,0 +1,72 @@
+FROM node:24-trixie-slim AS node-base
+
+FROM python:3.12-slim-trixie AS builder
+COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-base /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /usr/local/bin/uv
+
+WORKDIR /src
+COPY LICENSE pyproject.toml uv.lock ./
+COPY pqshift ./pqshift
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv
+RUN uv sync --frozen --no-dev --no-editable
+
+WORKDIR /opt/pqshift/qscan
+COPY pqshift/qscan/package.json pqshift/qscan/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+
+FROM python:3.12-slim-trixie
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf '[safe]\n\tdirectory = *\n' > /etc/gitconfig
+
+COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-base /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder /opt/pqshift/qscan /opt/pqshift/qscan
+COPY sample_bank /app/sample_bank
+
+ARG INSTALL_AGY=1
+RUN if [ "$INSTALL_AGY" = "1" ]; then \
+        PQSHIFT_HOME=/opt/pqshift /opt/venv/bin/python -m pqshift.antigravity --install --link /usr/local/bin/agy; \
+    fi
+
+ARG UID=1000
+ARG GID=1000
+RUN (getent group "$GID" >/dev/null || groupadd -g "$GID" pqshift) \
+    && (getent passwd "$UID" >/dev/null || useradd -u "$UID" -g "$GID" -m -d /data/home pqshift) \
+    && mkdir -p /data/home /data/pqshift /workspace \
+    && chown -R "${UID}:${GID}" /data /workspace \
+    && chmod 0700 /data/home
+
+ENV PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \
+    HOME="/data/home" \
+    XDG_CONFIG_HOME="/data/home/.config" \
+    XDG_DATA_HOME="/data/home/.local/share" \
+    XDG_CACHE_HOME="/tmp/cache" \
+    TMPDIR="/tmp" \
+    NPM_CONFIG_CACHE="/tmp/.npm" \
+    PQSHIFT_HOME="/data/pqshift" \
+    PQSHIFT_QSCAN_PATH="/opt/pqshift/qscan/node_modules/@quantakrypto/qscan/dist/cli.js" \
+    PQSHIFT_SAMPLE_DIR="/app/sample_bank" \
+    PQSHIFT_WORKSPACE_ROOT="/workspace" \
+    PQSHIFT_HOST="0.0.0.0" \
+    PQSHIFT_NO_BROWSER="1" \
+    PQSHIFT_DOCKER="1" \
+    PYTHONDONTWRITEBYTECODE="1" \
+    PYTHONUNBUFFERED="1"
+
+USER ${UID}:${GID}
+WORKDIR /workspace
+EXPOSE 8420
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/opt/venv/bin/pqshift", "web", "--host", "0.0.0.0", "--port", "8420", "--no-browser"]

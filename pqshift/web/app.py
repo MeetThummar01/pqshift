@@ -1,29 +1,78 @@
-"""The review page. It only listens on this computer."""
+"""The review page. It only accepts requests from trusted localhost hosts."""
 
+import os
 import secrets
+import signal
 import threading
 import webbrowser
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
 from pqshift import ai as ai_mod, antigravity, plan, ranking, review, target
 from pqshift.workspace import ERRORS, Workspace
 
+WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
 
-def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None, model: str = "") -> Flask:
+
+def _host_name(raw: str) -> str:
+    if not raw:
+        return ""
+    parsed = urlsplit(f"//{raw.strip()}")
+    return (parsed.hostname or "").lower()
+
+
+def _allowed_hosts(bind_host: str = "127.0.0.1", extra: set[str] | None = None) -> set[str]:
+    hosts = {"127.0.0.1", "localhost", "::1"}
+    if bind_host and bind_host not in WILDCARD_HOSTS:
+        hosts.add(_host_name(bind_host) or bind_host.lower())
+    if extra:
+        hosts.update(_host_name(h) or h.strip().lower() for h in extra if h and h != "*")
+    raw_env = os.environ.get("PQSHIFT_ALLOW_HOSTS", "")
+    for item in raw_env.split(","):
+        cleaned = _host_name(item) or item.strip().lower()
+        if cleaned and cleaned != "*":
+            hosts.add(cleaned)
+    return hosts
+
+
+def create_app(
+    where: str = "",
+    ai: str = "auto",
+    run_tests: bool | None = None,
+    model: str = "",
+    host: str = "127.0.0.1",
+    allowed_hosts: set[str] | None = None,
+) -> Flask:
     app = Flask(__name__)
     app.config["TOKEN"] = secrets.token_urlsafe(32)
     app.config["MAX_CONTENT_LENGTH"] = 1_000_000
+    allowlist = _allowed_hosts(host, allowed_hosts)
+
     spaces: dict[str, Workspace] = {}  # holds the open project under "now"
     opening = {"running": False, "message": "", "error": "", "target": ""}
     jobs: dict[str, dict] = {}
-    ai_login = {"running": False, "error": ""}
+    ai_setup = {"running": False, "phase": "idle", "message": "", "error": ""}
+    ai_triage = {"running": False, "error": ""}
+    ai_login = {
+        "running": False,
+        "phase": "idle",
+        "mode": "code" if antigravity.is_headless() else "browser",
+        "login_id": "",
+        "auth_url": "",
+        "message": "",
+        "code_submitted": False,
+        "error": "",
+    }
+    active_login: dict[str, object] = {"session": None, "cancelled": False}
     ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
     lock = threading.RLock()
 
     def current_ai(refresh: bool = False) -> dict:
         with lock:
             now = spaces.get("now")
+            setup_snap = dict(ai_setup)
             login_snap = dict(ai_login)
             cached = ai_cached["status"]
         if now is not None and not refresh:
@@ -41,6 +90,8 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
             "logged_in": st.logged_in,
             "account": st.account,
             "message": st.message,
+            "headless": antigravity.is_headless(),
+            "setup_running": setup_snap["running"],
             "login_running": login_snap["running"],
             "login_error": login_snap["error"],
         }
@@ -55,8 +106,8 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is already running.")
-            if ai_login["running"]:
-                raise review.ReviewError("Google sign-in is still in progress. Finish signing in, then open a project.")
+            if ai_setup["running"] or ai_login["running"]:
+                raise review.ReviewError("Antigravity setup or sign-in is in progress. Finish that first, then open a project.")
             if any(job["running"] for job in jobs.values()):
                 raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
@@ -89,9 +140,12 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
     @app.before_request
     def only_this_page():
         # Approving changes source code, so other websites and hosts must not be able to call this.
-        if request.host.rsplit(":", 1)[0] not in ("127.0.0.1", "localhost"):
+        if _host_name(request.host) not in allowlist:
             abort(403)
         if request.method == "POST":
+            origin = request.headers.get("Origin") or request.headers.get("Referer")
+            if origin and _host_name(origin.split("://", 1)[-1].split("/", 1)[0]) not in allowlist:
+                abort(403)
             sent = request.headers.get("X-Pqshift-Token", "")
             if not secrets.compare_digest(sent.encode(), app.config["TOKEN"].encode()):
                 abort(403)
@@ -115,7 +169,16 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
     @app.get("/")
     def page():
         sample = str(target.SAMPLE) if target.SAMPLE.is_dir() else ""
-        return render_template("index.html", token=app.config["TOKEN"], sample=sample)
+        ws_dir = os.environ.get("PQSHIFT_WORKSPACE_ROOT", "").strip() or "/workspace"
+        ws_path = Path(ws_dir)
+        workspace = ws_dir if ws_path.is_dir() and ws_path.resolve() != target.SAMPLE.resolve() else ""
+        return render_template(
+            "index.html",
+            token=app.config["TOKEN"],
+            sample=sample,
+            workspace=workspace,
+            in_docker=target.in_docker(),
+        )
 
     @app.get("/favicon.ico")
     def no_icon():
@@ -126,10 +189,16 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
         with lock:
             opening_snap = dict(opening)
             jobs_snap = {k: dict(v) for k, v in jobs.items()}
+            setup_snap = dict(ai_setup)
+            login_snap = dict(ai_login)
+            triage_snap = dict(ai_triage)
             now = spaces.get("now")
         ai_info = current_ai()
         if now is None:
-            return jsonify(project=None, opening=opening_snap, ai=ai_info, items=[], jobs={}, log=[], log_intact=True)
+            return jsonify(
+                project=None, opening=opening_snap, ai=ai_info, ai_setup=setup_snap, ai_login=login_snap,
+                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True,
+            )
         with now._lock:
             items, listed = [], set()
             ranked = now.ranked
@@ -142,50 +211,262 @@ def create_app(where: str = "", ai: str = "auto", run_tests: bool | None = None,
             entries, intact = now.reviews.history()
             return jsonify(
                 project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
-                ai=ai_info, can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
+                ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
+                can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
                 log=entries[::-1], log_intact=intact, jobs=jobs_snap,
             )
 
     @app.get("/api/jobs")
     def job_list():
+        ai_info = current_ai()
         with lock:
-            return jsonify(jobs={k: dict(v) for k, v in jobs.items()}, opening=dict(opening), ai_login=dict(ai_login))
+            return jsonify(
+                jobs={k: dict(v) for k, v in jobs.items()},
+                opening=dict(opening),
+                ai_setup=dict(ai_setup),
+                ai_login=dict(ai_login),
+                ai_triage=dict(ai_triage),
+                ai=ai_info,
+            )
 
     @app.get("/api/ai/status")
     def ai_status():
         return jsonify(current_ai(refresh=True))
 
-    @app.post("/api/ai/login")
-    def ai_login_start():
+    @app.post("/api/ai/setup")
+    def ai_setup_start():
+        body = request.get_json(silent=True) or {}
+        force = body.get("force", False)
+        if type(force) is not bool:
+            abort(400, "force must be true or false.")
         with lock:
-            if ai_login["running"]:
-                raise review.ReviewError("Google sign-in is already in progress.")
-            ai_login.update(running=True, error="")
-            snap = dict(ai_login)
-        threading.Thread(target=_run_login, daemon=True).start()
+            if ai_setup["running"] or ai_login["running"]:
+                raise review.ReviewError("Antigravity setup or sign-in is already in progress.")
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
+            ai_setup.update(running=True, phase="downloading", message="Checking Antigravity CLI...", error="")
+            snap = dict(ai_setup)
+        threading.Thread(target=_run_setup, args=(force,), daemon=True).start()
         return jsonify(snap), 202
 
-    def _run_login() -> None:
+    def _run_setup(force: bool) -> None:
+        def report_progress(message: str) -> None:
+            with lock:
+                ai_setup["message"] = message
+                low = message.lower()
+                if "verifying" in low:
+                    ai_setup["phase"] = "verifying"
+                elif "installing" in low:
+                    ai_setup["phase"] = "extracting"
+
         try:
-            st = antigravity.login()
+            antigravity.install(progress=report_progress, force=force)
+            st = antigravity.probe()
             with lock:
                 ai_cached["status"] = st
-                ai_login["running"] = False
                 now = spaces.get("now")
             if now is not None:
-                refreshed = now.refresh_ai(status=st)
-                with lock:
-                    ai_cached["status"] = refreshed
+                now.bind_ai(st)
+            with lock:
+                ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
         except ERRORS as error:
             with lock:
-                ai_login["error"] = str(error)
+                ai_setup.update(running=False, phase="error", message=str(error), error=str(error))
+        except Exception:
+            app.logger.exception("Antigravity setup failed")
+            with lock:
+                ai_setup.update(
+                    running=False, phase="error",
+                    message="Antigravity setup failed. Check the terminal for details.",
+                    error="Antigravity setup failed. Check the terminal for details.",
+                )
+
+    @app.post("/api/ai/login")
+    def ai_login_start():
+        body = request.get_json(silent=True) or {}
+        no_browser = body.get("no_browser")
+        auto_install = body.get("auto_install", True)
+        if no_browser is not None and type(no_browser) is not bool:
+            abort(400, "no_browser must be true, false, or null.")
+        if type(auto_install) is not bool:
+            abort(400, "auto_install must be true or false.")
+        use_code = antigravity.is_headless() if no_browser is None else no_browser
+
+        with lock:
+            if ai_login["running"] or ai_setup["running"]:
+                raise review.ReviewError("Google sign-in or setup is already in progress.")
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
+            if not antigravity.find_agy() and not auto_install:
+                raise review.ReviewError("Antigravity CLI is not set up yet.")
+            login_id = secrets.token_urlsafe(16)
+            active_login["cancelled"] = False
+            active_login["session"] = None
+            ai_setup["error"] = ""
+            ai_login.update(
+                running=True,
+                phase="starting",
+                mode="code" if use_code else "browser",
+                login_id=login_id,
+                auth_url="",
+                message="Starting Google sign-in...",
+                code_submitted=False,
+                error="",
+            )
+            snap = dict(ai_login)
+        threading.Thread(target=_run_login, args=(login_id, use_code, auto_install), daemon=True).start()
+        return jsonify(snap), 202
+
+    def _run_login(login_id: str, use_code: bool, auto_install: bool) -> None:
+        def report_install(message: str) -> None:
+            with lock:
+                if ai_login.get("login_id") == login_id:
+                    ai_login["message"] = message
+                ai_setup["message"] = message
+
+        def on_session_update(snap: dict) -> None:
+            with lock:
+                if ai_login.get("login_id") != login_id or active_login["cancelled"]:
+                    return
+                # Keep running=True until workspace credentials finish binding after success.
+                is_done = snap["phase"] == "done"
+                ai_login.update(
+                    phase="verifying" if is_done else snap["phase"],
+                    mode=snap["mode"],
+                    auth_url=snap["auth_url"],
+                    message=snap["message"],
+                    code_submitted=snap["code_submitted"],
+                    error=snap["error"],
+                )
+                if snap["phase"] in ("error", "cancelled"):
+                    ai_login["running"] = False
+
+        try:
+            exe = antigravity.find_agy()
+            if not exe:
+                if not auto_install:
+                    raise review.ReviewError("Antigravity CLI is not set up yet.")
+                with lock:
+                    ai_login.update(phase="installing", message="Downloading Antigravity CLI...")
+                    ai_setup.update(running=True, phase="downloading", message="Downloading Antigravity CLI...", error="")
+                exe = str(antigravity.install(progress=report_install, cancel_check=lambda: bool(active_login["cancelled"])))
+                with lock:
+                    ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
+            if active_login["cancelled"]:
+                return
+
+            if not use_code and getattr(antigravity.login, "__module__", "") != "pqshift.antigravity":
+                with lock:
+                    ai_login.update(phase="browser_waiting", message="Waiting for Google sign-in in your browser...")
+                st = antigravity.login(no_browser=False)
+            else:
+                session = antigravity.LoginSession(exe, no_browser=use_code, on_update=on_session_update)
+                with lock:
+                    if active_login["cancelled"]:
+                        return
+                    active_login["session"] = session
+                session.start()
+                st = session.wait()
+
+            with lock:
+                if active_login["cancelled"] or ai_login.get("login_id") != login_id:
+                    return
+                ai_cached["status"] = st
+                now = spaces.get("now")
+            if now is not None:
+                now.bind_ai(st)
+            with lock:
+                if ai_login.get("login_id") == login_id:
+                    if now is not None:
+                        ai_triage.update(running=True, error="")
+                    ai_login.update(
+                        running=False,
+                        phase="done",
+                        auth_url="",
+                        error="",
+                        message=f"Signed in as {st.account}." if st.account else "Signed in with Google.",
+                    )
+            if now is not None:
+                def _run_triage() -> None:
+                    try:
+                        now.triage_ai()
+                    except ERRORS as err:
+                        with lock:
+                            ai_triage["error"] = str(err)
+                    except Exception:
+                        app.logger.exception("Post-login triage failed")
+                    finally:
+                        with lock:
+                            ai_triage["running"] = False
+
+                threading.Thread(target=_run_triage, daemon=True).start()
+        except ERRORS as error:
+            with lock:
+                if ai_setup["running"]:
+                    ai_setup.update(
+                        running=False,
+                        phase="cancelled" if active_login["cancelled"] else "error",
+                        message="" if active_login["cancelled"] else str(error),
+                        error="" if active_login["cancelled"] else str(error),
+                    )
+                if ai_login.get("login_id") == login_id and not active_login["cancelled"]:
+                    ai_login.update(running=False, phase="error", auth_url="", error=str(error), message=str(error))
         except Exception:
             app.logger.exception("Google sign-in failed")
+            msg = "Google sign-in failed. Check the terminal for details."
             with lock:
-                ai_login["error"] = "Google sign-in failed. Check the terminal for details."
+                if ai_setup["running"]:
+                    ai_setup.update(
+                        running=False,
+                        phase="cancelled" if active_login["cancelled"] else "error",
+                        message="" if active_login["cancelled"] else msg,
+                        error="" if active_login["cancelled"] else msg,
+                    )
+                if ai_login.get("login_id") == login_id and not active_login["cancelled"]:
+                    ai_login.update(running=False, phase="error", auth_url="", error=msg, message=msg)
         finally:
             with lock:
-                ai_login["running"] = False
+                if ai_login.get("login_id") == login_id:
+                    active_login["session"] = None
+                    if ai_setup["running"]:
+                        ai_setup["running"] = False
+                    ai_login["running"] = False
+
+    @app.post("/api/ai/login/code")
+    def ai_login_code():
+        code = _field("code")
+        body = request.get_json(silent=True) or {}
+        req_id = body.get("login_id", "")
+        if req_id and not isinstance(req_id, str):
+            abort(400, "login_id must be a string.")
+        with lock:
+            if not ai_login["running"] or (req_id and req_id != ai_login["login_id"]):
+                raise review.ReviewError("No matching Google sign-in session is active.")
+            session = active_login.get("session")
+        if session is None:
+            raise review.ReviewError("Sign-in is not waiting for an authorization code.")
+        session.submit_code(code)
+        with lock:
+            return jsonify(dict(ai_login))
+
+    @app.post("/api/ai/login/cancel")
+    def ai_login_cancel():
+        body = request.get_json(silent=True) or {}
+        req_id = body.get("login_id", "")
+        if req_id and not isinstance(req_id, str):
+            abort(400, "login_id must be a string.")
+        with lock:
+            if req_id and ai_login["login_id"] and req_id != ai_login["login_id"]:
+                raise review.ReviewError("No matching Google sign-in session is active.")
+            active_login["cancelled"] = True
+            session = active_login.get("session")
+            active_login["session"] = None
+            ai_setup.update(running=False, error="")
+            ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="Google sign-in cancelled.")
+            snap = dict(ai_login)
+        if session is not None:
+            session.cancel()
+        return jsonify(snap)
 
     @app.get("/plan.md")
     def plan_file():
@@ -310,12 +591,26 @@ def _aside(space: Workspace) -> list[dict]:
     ]
 
 
-def serve(where: str, port: int, ai: str, open_browser: bool = True, model: str = "") -> None:
-    app = create_app(where, ai, model=model)
-    address = f"http://127.0.0.1:{port}"
-    print(f"Review page: {address}  (Ctrl+C to stop)")
+def serve(where: str, port: int, ai: str, open_browser: bool = True, model: str = "", host: str = "127.0.0.1") -> None:
+    app = create_app(where, ai, model=model, host=host)
+    display_host = "127.0.0.1" if host in WILDCARD_HOSTS else host
+    address = f"http://{display_host}:{port}"
+    extra = f"  (listening on {host}:{port})" if host in WILDCARD_HOSTS else ""
+    print(f"Review page: {address}{extra}  (Ctrl+C to stop)", flush=True)
     if where:
         app.config["OPEN"](where)
-    if open_browser:
+    if open_browser and not antigravity.is_headless():
         threading.Timer(1.0, webbrowser.open, [address]).start()
-    app.run(host="127.0.0.1", port=port, threaded=True)
+
+    def _cleanup(_signum, _frame):
+        antigravity.cancel_active_logins()
+        raise SystemExit(0)
+
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+            if sig is not None:
+                signal.signal(sig, _cleanup)
+    try:
+        app.run(host=host, port=port, threaded=True)
+    finally:
+        antigravity.cancel_active_logins()

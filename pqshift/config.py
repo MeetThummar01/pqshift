@@ -4,6 +4,8 @@ A pqshift.toml corrects what pqshift would otherwise guess: what each file prote
 long for, which algorithms are approved and how to run the tests.
 """
 
+import hashlib
+import os
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -102,6 +104,15 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
     root = Path(root).resolve()
     if not root.is_dir():
         raise ConfigError(f"There is no folder {root}.")
+    if state is None:
+        env_state = os.environ.get("PQSHIFT_STATE_DIR", "").strip()
+        if env_state:
+            key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+            state = Path(env_state) / key
+        elif not os.access(root, os.W_OK):
+            pq_home = Path(os.environ.get("PQSHIFT_HOME") or Path.home() / ".pqshift")
+            key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+            state = pq_home / "state" / key
     path = root / "pqshift.toml"
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))

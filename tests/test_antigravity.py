@@ -319,7 +319,7 @@ def test_cli_login_and_web_ai_login_endpoints(tmp_path, monkeypatch, capsys):
 
     # Failed login surfaces error in /api/state (ai.login_error)
     monkeypatch.setattr(antigravity, "login", lambda no_browser=False: (_ for _ in ()).throw(ai.AIError("browser closed")))
-    assert client.post("/api/ai/login", json={}, headers=headers).status_code == 202
+    assert client.post("/api/ai/login", json={"no_browser": False}, headers=headers).status_code == 202
     for _ in range(100):
         if not client.get("/api/jobs").get_json()["ai_login"]["running"]:
             break
@@ -328,10 +328,271 @@ def test_cli_login_and_web_ai_login_endpoints(tmp_path, monkeypatch, capsys):
 
     # Successful login clears error and marks logged_in
     monkeypatch.setattr(antigravity, "login", lambda no_browser=False: ai.AIStatus("antigravity", "Antigravity (Google)", True, True, "dev@bank.example"))
-    assert client.post("/api/ai/login", json={}, headers=headers).status_code == 202
+    assert client.post("/api/ai/login", json={"no_browser": False}, headers=headers).status_code == 202
     for _ in range(100):
         if not client.get("/api/jobs").get_json()["ai_login"]["running"]:
             break
         time.sleep(0.05)
     final_ai = client.get("/api/state").get_json()["ai"]
     assert final_ai["logged_in"] and final_ai["login_error"] == ""
+
+
+def test_antigravity_install_and_t3_discovery(tmp_path, monkeypatch):
+    import hashlib
+    import http.server
+    import io
+    import tarfile
+    import threading
+
+    monkeypatch.delenv("PQSHIFT_AGY_BIN", raising=False)
+    monkeypatch.setenv("PQSHIFT_HOME", str(tmp_path / "pqhome"))
+    monkeypatch.setenv("PATH", "")
+
+    # 1. Reuse T3 Code's managed cache when present on host (and skip inside Docker)
+    from pqshift import target as pq_target
+    monkeypatch.setattr(pq_target, "in_docker", lambda: False)
+    t3_home = tmp_path / "userhome"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: t3_home))
+    t3_plat = antigravity._t3_platform()
+    if t3_plat:
+        t3_vdir = t3_home / ".t3" / "tools" / "antigravity-acp" / t3_plat / "versions" / "rel1"
+        t3_vdir.mkdir(parents=True)
+        exe_name = "agy.exe" if sys.platform == "win32" else "agy"
+        (t3_vdir / exe_name).write_text("bin", encoding="utf-8")
+        if sys.platform != "win32":
+            (t3_vdir / exe_name).chmod(0o755)
+        (t3_vdir / ".install-complete.json").write_text(json.dumps({"executable": {"name": exe_name}}), encoding="utf-8")
+        (t3_vdir.parent.parent / "active.json").write_text(json.dumps({"releaseId": "rel1"}), encoding="utf-8")
+        assert Path(antigravity.find_agy()).name == exe_name
+        monkeypatch.setattr(pq_target, "in_docker", lambda: True)
+        assert antigravity.find_agy() is None
+        monkeypatch.setattr(pq_target, "in_docker", lambda: False)
+
+        # Rejects dot traversal in active.json releaseId
+        active_path = t3_vdir.parent.parent / "active.json"
+        active_path.write_text(json.dumps({"releaseId": ".."}), encoding="utf-8")
+        assert antigravity.find_agy() is None
+
+    # Ignore rogue CWD agy binary on PATH lookup and support quoted Windows PATH entries
+    rogue_dir = tmp_path / "rogue_cwd"
+    rogue_dir.mkdir()
+    rogue_name = "agy.cmd" if sys.platform == "win32" else "agy"
+    (rogue_dir / rogue_name).write_text("echo pwned", encoding="utf-8")
+    monkeypatch.chdir(rogue_dir)
+    assert antigravity._which_no_cwd("agy") is None
+    if sys.platform == "win32":
+        quoted_dir = tmp_path / "quoted path"
+        quoted_dir.mkdir()
+        (quoted_dir / "agy.cmd").write_text("echo ok", encoding="utf-8")
+        monkeypatch.setenv("PATH", f'"{quoted_dir}"')
+        assert Path(antigravity._which_no_cwd("agy")).parent == quoted_dir
+        monkeypatch.setenv("PATH", "")
+
+    # 2. Local ACP registry HTTP download, SHA-256 verification, nested cmd, raw .exe, and tar-slip rejection
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "emptyhome"))
+    plat = antigravity._registry_platform()
+    payload = b"echo fake-agy" if sys.platform != "win32" else b"MZfake"
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("bin/antigravity")
+        info.size = len(payload)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(payload))
+    good_tar = tar_buf.getvalue()
+
+    bad_buf = io.BytesIO()
+    with tarfile.open(fileobj=bad_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("../../evil")
+        info.size = 4
+        tf.addfile(info, io.BytesIO(b"nope"))
+    evil_tar = bad_buf.getvalue()
+
+    good_sha = hashlib.sha256(good_tar).hexdigest()
+    evil_sha = hashlib.sha256(evil_tar).hexdigest()
+    raw_sha = hashlib.sha256(payload).hexdigest()
+    active_archive = {"data": good_tar, "sha": good_sha, "ext": "pkg.tar.gz", "cmd": "./bin/antigravity"}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/registry.json":
+                body = json.dumps({
+                    "agents": [{
+                        "id": "antigravity-acp",
+                        "version": "1.6.4",
+                        "distribution": {"binary": {plat: {
+                            "archive": f"http://127.0.0.1:{server.server_port}/{active_archive['ext']}",
+                            "cmd": active_archive["cmd"],
+                            "sha256": active_archive["sha"],
+                            "args": ["acp", "--process-per-session"],
+                        }}},
+                    }],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(active_archive["data"])))
+                self.end_headers()
+                self.wfile.write(active_archive["data"])
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("PQSHIFT_ACP_REGISTRY_URL", f"http://127.0.0.1:{server.server_port}/registry.json")
+        # Bad SHA-256 fails cleanly and leaves no binary
+        active_archive["sha"] = "0" * 64
+        with pytest.raises(ai.AIError, match="SHA-256"):
+            antigravity.install()
+        assert antigravity.find_agy() is None
+
+        # Tar-slip entry fails cleanly
+        active_archive.update(data=evil_tar, sha=evil_sha)
+        with pytest.raises(ai.AIError, match="unsafe path"):
+            antigravity.install()
+        assert not (tmp_path / "pqhome" / "evil").exists()
+
+        # Valid nested archive installs and is discovered by find_agy() + _acp_args()
+        active_archive.update(data=good_tar, sha=good_sha, ext="pkg.tar.gz", cmd="./bin/antigravity")
+        installed = antigravity.install()
+        assert installed.is_file() and installed.parent.name == "bin" and antigravity.find_agy() == str(installed)
+        assert antigravity._acp_args(str(installed)) == ["acp", "--process-per-session"]
+
+        # Raw executable distribution + CLI `setup --force` beats an existing PATH `agy`
+        path_bin_dir = tmp_path / "path_bins"
+        path_bin_dir.mkdir()
+        (path_bin_dir / rogue_name).write_text("old", encoding="utf-8")
+        if sys.platform != "win32":
+            (path_bin_dir / rogue_name).chmod(0o755)
+        monkeypatch.setenv("PATH", str(path_bin_dir))
+        active_archive.update(data=payload, sha=raw_sha, ext="cli_raw.exe", cmd="./cli_raw.exe")
+        assert cli.main(["setup", "--force"]) == 0
+        assert Path(antigravity.find_agy()).name == "cli_raw.exe"
+
+        # POST /api/ai/setup checks
+        monkeypatch.setenv("PQSHIFT_HOME", str(tmp_path / "pqhome2"))
+        monkeypatch.setenv("PATH", "")
+        active_archive.update(data=good_tar, sha=good_sha, ext="pkg.tar.gz", cmd="./bin/antigravity")
+        monkeypatch.setattr(antigravity, "probe", lambda: ai.AIStatus("antigravity", "Antigravity (Google)", True, False))
+        app = web.create_app()
+        client = app.test_client()
+        headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+        assert client.post("/api/ai/login", json={"no_browser": True, "auto_install": False}, headers=headers).status_code == 409
+        assert client.post("/api/ai/setup", json={"force": "yes"}, headers=headers).status_code == 400
+        assert client.post("/api/ai/setup", json={}, headers=headers).status_code == 202
+        for _ in range(100):
+            if not client.get("/api/jobs").get_json()["ai_setup"]["running"]:
+                break
+            time.sleep(0.05)
+        assert client.get("/api/state").get_json()["ai"]["installed"] is True
+    finally:
+        server.shutdown()
+
+
+def test_headless_login_session_and_web_code_flow(tmp_path, monkeypatch):
+    flag = tmp_path / "authed.flag"
+    dispatcher = tmp_path / "agy_dispatch.py"
+    dispatcher.write_text(
+        f'''import os, sys, time
+from pathlib import Path
+if sys.argv[1:] and sys.argv[1] == "login":
+    if "--no-browser" in sys.argv:
+        # Split ANSI CSI and OAuth URL across separate flushes without trailing newline on prompt
+        sys.stdout.buffer.write(b"\\x1b")
+        sys.stdout.buffer.flush()
+        time.sleep(0.03)
+        sys.stdout.buffer.write(b"[36mhttps://accounts.google.com/o/oauth2/auth?")
+        sys.stdout.buffer.flush()
+        time.sleep(0.03)
+        sys.stdout.buffer.write(b"state=xyz\\x1b[0m\\nPaste code: ")
+        sys.stdout.buffer.flush()
+        code = sys.stdin.readline().strip()
+        if code == "GOOD-CODE":
+            Path({str(flag)!r}).write_text("ok")
+            sys.exit(0)
+        if code == "STDOUT-ERR":
+            sys.stdout.write("Error: code rejected on stdout\\n")
+            sys.stdout.flush()
+            sys.stderr.write("\\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        sys.stderr.write("Error: invalid_grant\\n")
+        sys.exit(1)
+    time.sleep(5)
+    sys.exit(0)
+os.environ["FAKE_ACP_MODE"] = "ok" if Path({str(flag)!r}).exists() else "unauthenticated"
+exec(compile(Path({str(tmp_path / "fake_agent.py")!r}).read_text(), "fake_agent.py", "exec"))
+''',
+        encoding="utf-8",
+    )
+    (tmp_path / "fake_agent.py").write_text(FAKE_AGENT, encoding="utf-8")
+    (tmp_path / "caps.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FAKE_ACP_LOG", str(tmp_path / "caps.json"))
+    if sys.platform == "win32":
+        shim = tmp_path / "agy.cmd"
+        shim.write_text(f'@echo off\r\n"{sys.executable}" "{dispatcher}" %*\r\n', encoding="utf-8")
+    else:
+        shim = tmp_path / "agy"
+        shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{dispatcher}" "$@"\n', encoding="utf-8")
+        shim.chmod(0o755)
+    monkeypatch.setenv("PQSHIFT_AGY_BIN", str(shim))
+
+    # Direct headless login via code_provider verifies split ANSI/URL assembly and whitespace-stderr fallback
+    st = antigravity.login(no_browser=True, code_provider=lambda u: "GOOD-CODE" if u.endswith("state=xyz") else "BAD")
+    assert st.logged_in and flag.exists()
+    flag.unlink()
+    with pytest.raises(ai.AIError, match="code rejected on stdout"):
+        antigravity.login(no_browser=True, code_provider=lambda u: "STDOUT-ERR")
+
+    # Web UI headless login state machine with open workspace
+    (tmp_path / "vault.py").write_text("from cryptography.hazmat.primitives.asymmetric import rsa\n")
+    app = web.create_app()
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.post("/api/open", json={"target": str(tmp_path)}, headers=headers).status_code == 202
+    for _ in range(100):
+        if not client.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.05)
+    assert client.get("/api/state").get_json()["can_draft"] is False
+
+    # Cancel browser-mode login kills active child session cleanly
+    assert client.post("/api/ai/login", json={"no_browser": False}, headers=headers).status_code == 202
+    assert client.post("/api/open", json={"target": str(tmp_path)}, headers=headers).status_code == 409
+    assert client.post("/api/ai/login/cancel", json={}, headers=headers).status_code == 200
+    assert client.get("/api/jobs").get_json()["ai_login"]["phase"] == "cancelled"
+
+    # Cancel headless code flow
+    res = client.post("/api/ai/login", json={"no_browser": True}, headers=headers)
+    assert res.status_code == 202
+    login_id = res.get_json()["login_id"]
+    for _ in range(100):
+        job = client.get("/api/jobs").get_json()["ai_login"]
+        if job["phase"] == "awaiting_code":
+            break
+        time.sleep(0.05)
+    assert job["auth_url"] == "https://accounts.google.com/o/oauth2/auth?state=xyz"
+    assert client.post("/api/ai/login/cancel", json={"login_id": login_id}, headers=headers).status_code == 200
+    assert client.get("/api/jobs").get_json()["ai_login"]["phase"] == "cancelled"
+
+    # Full code submit + validation + post-login triage completion
+    res = client.post("/api/ai/login", json={"no_browser": True}, headers=headers)
+    login_id = res.get_json()["login_id"]
+    for _ in range(100):
+        job = client.get("/api/jobs").get_json()["ai_login"]
+        if job["phase"] == "awaiting_code":
+            break
+        time.sleep(0.05)
+    assert client.post("/api/ai/login/code", json={"login_id": login_id, "code": "bad\ncode"}, headers=headers).status_code == 409
+    assert client.post("/api/ai/login/code", json={"login_id": "wrong", "code": "GOOD-CODE"}, headers=headers).status_code == 409
+    assert client.post("/api/ai/login/code", json={"login_id": login_id, "code": "GOOD-CODE"}, headers=headers).status_code == 200
+    for _ in range(100):
+        jobs = client.get("/api/jobs").get_json()
+        if not jobs["ai_login"]["running"] and not jobs["ai_triage"]["running"]:
+            break
+        time.sleep(0.05)
+    state = client.get("/api/state").get_json()
+    assert state["ai"]["logged_in"] is True and state["can_draft"] is True

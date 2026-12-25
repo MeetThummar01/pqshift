@@ -26,11 +26,11 @@ class Workspace:
         self.reviews = review.Reviews(self.project)
         self.report = scanner.survey(self.project, progress)
         self.note = triage.describe(self.project, self.report, self.ask, progress, model=self.model, ai_name=self.ai_name)
-        if not self.ask and self.ai_status.provider == "antigravity" and self.ai_status.message and not self.note:
+        if not self.ask and self.ai_status.provider == "antigravity" and self.ai_status.installed and self.ai_status.message and not self.note:
             self.note = self.ai_status.message
 
-    def refresh_ai(self, progress: Progress = quiet, status: ai_mod.AIStatus | None = None) -> ai_mod.AIStatus:
-        """Re-check AI credentials (for example after Google login) and triage without blocking state reads."""
+    def bind_ai(self, status: ai_mod.AIStatus | None = None) -> ai_mod.AIStatus:
+        """Bind AI credentials synchronously so can_draft updates immediately after sign-in."""
         if status is not None and status.logged_in and status.provider == "antigravity":
             from pqshift import antigravity
 
@@ -42,12 +42,24 @@ class Workspace:
             self.ai_status, self.ai_name, self.ask = st, name, ask
             if ask:
                 self.note = ""
-        if ask:
-            note = triage.describe(
-                self.project, self.report, ask, progress, model=self.model, ai_name=name, lock=self._lock,
-            )
-            with self._lock:
-                self.note = note
+        return st
+
+    def triage_ai(self, progress: Progress = quiet) -> None:
+        """Run triage in the background once AI credentials are bound."""
+        with self._lock:
+            ask, name = self.ask, self.ai_name
+        if not ask:
+            return
+        note = triage.describe(
+            self.project, self.report, ask, progress, model=self.model, ai_name=name, lock=self._lock,
+        )
+        with self._lock:
+            self.note = note
+
+    def refresh_ai(self, progress: Progress = quiet, status: ai_mod.AIStatus | None = None) -> ai_mod.AIStatus:
+        """Re-check AI credentials (for example after Google login) and triage without blocking state reads."""
+        st = self.bind_ai(status)
+        self.triage_ai(progress)
         return st
 
     @property

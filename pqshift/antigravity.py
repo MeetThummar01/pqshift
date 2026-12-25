@@ -1,36 +1,414 @@
 """Official Antigravity ACP client (`agent-client-protocol` + `agy acp`) with Google Account login."""
 
 import asyncio
+import codecs
+import hashlib
+import hmac
 import json
 import os
+import platform
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import acp
 import acp.schema as s
 
+from pqshift import target
 from pqshift.ai import AIError, AIStatus, AuthRequiredError, Question
 
 STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB so large JSON-RPC file payloads never overrun 64 KiB
 PROBE_TIMEOUT = 10.0
 PROMPT_TIMEOUT = 900.0
+DOWNLOAD_TIMEOUT = 30.0
+MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB
+URL_WAIT_TIMEOUT = 20.0
+EXCHANGE_TIMEOUT = 30.0
+LOGIN_TIMEOUT = 300.0
+ACP_REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+AGENT_ID = "antigravity-acp"
+OAUTH_HOST = "accounts.google.com"
 STRONG_MODELS = ("neon", "carbon", "helium", "hydrogen")
 FAST_MODELS = ("helium", "hydrogen", "neon", "carbon")
 STRIP_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY")
 FENCE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.S)
+ANSI_ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]")
+GOOGLE_OAUTH_URL = re.compile(r"https://accounts\.google\.com/[^\s\"'<>\x00-\x1f\x7f]+")
+ANY_HTTP_URL = re.compile(r"https?://[^\s\"'<>\x00-\x1f\x7f]+")
+CODE_PROMPT = re.compile(r"(?:paste|enter).*?(?:code|url)|[:>]\s*$", re.I)
+RELEASE_ID_RE = re.compile(r"^(?!\.\.?$)[A-Za-z0-9][A-Za-z0-9._-]*$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+_install_lock = threading.Lock()
+_sessions_lock = threading.Lock()
+_active_sessions: set["LoginSession"] = set()
+
+
+def _registry_platform() -> str:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64", "x64"):
+        arch = "x86_64"
+    elif machine in ("arm64", "aarch64"):
+        arch = "aarch64"
+    else:
+        raise AIError(f"Unsupported CPU architecture {machine!r}. Install Antigravity from https://antigravity.google")
+    if sys.platform == "win32":
+        return f"windows-{arch}"
+    if sys.platform == "darwin":
+        return f"darwin-{arch}"
+    if sys.platform.startswith("linux"):
+        return f"linux-{arch}"
+    raise AIError(f"Unsupported operating system {sys.platform!r}. Install Antigravity from https://antigravity.google")
+
+
+def _t3_platform() -> str | None:
+    machine = platform.machine().lower()
+    arch = "x64" if machine in ("x86_64", "amd64", "x64") else "arm64" if machine in ("arm64", "aarch64") else ""
+    if not arch:
+        return None
+    if sys.platform == "win32":
+        return f"win32-{arch}"
+    if sys.platform == "darwin":
+        return f"darwin-{arch}"
+    if sys.platform.startswith("linux"):
+        return f"linux-{arch}"
+    return None
+
+
+def _is_executable_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    return sys.platform == "win32" or os.access(path, os.X_OK)
+
+
+def _which_no_cwd(name: str) -> str | None:
+    """Resolve a command from PATH without searching CWD first on Windows."""
+    path_dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d != "."]
+    if not path_dirs:
+        return None
+    if sys.platform != "win32":
+        return shutil.which(name, path=os.pathsep.join(path_dirs))
+    exts = [e.strip() for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e.strip()]
+    has_ext = Path(name).suffix.lower() in {e.lower() for e in exts}
+    candidates = [name] if has_ext else [f"{name}{ext}" for ext in exts]
+    for raw_dir in path_dirs:
+        clean_dir = raw_dir.strip().strip('"')
+        if not clean_dir or clean_dir == ".":
+            continue
+        base = Path(clean_dir)
+        if not base.is_absolute() or not base.is_dir():
+            continue
+        for cand in candidates:
+            full = base / cand
+            if full.is_file() and not full.is_symlink():
+                return str(full)
+    return None
+
+
+def _pqshift_roots() -> list[Path]:
+    roots: list[Path] = []
+    try:
+        roots.append(target.home() / "tools" / AGENT_ID / _registry_platform())
+    except AIError:
+        pass
+    if t3_plat := _t3_platform():
+        roots.append(target.home() / "tools" / AGENT_ID / t3_plat)
+    return roots
+
+
+def _t3_roots() -> list[Path]:
+    if target.in_docker():
+        return []
+    t3_plat = _t3_platform()
+    return [Path.home() / ".t3" / "tools" / AGENT_ID / t3_plat] if t3_plat else []
+
+
+def _read_active_binary(base: Path) -> str | None:
+    active_file = base / "active.json"
+    if not active_file.is_file():
+        return None
+    try:
+        active = json.loads(active_file.read_text(encoding="utf-8"))
+        release_id = active.get("releaseId", "") if isinstance(active, dict) else ""
+        if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
+            return None
+        vdir = (base / "versions" / release_id).resolve()
+        if not vdir.is_relative_to(base.resolve()):
+            return None
+        meta_file = vdir / ".install-complete.json"
+        if not meta_file.is_file():
+            return None
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        exe_info = meta.get("executable") if isinstance(meta, dict) else None
+        exe_name = exe_info.get("name", "") if isinstance(exe_info, dict) else ""
+        if not isinstance(exe_name, str) or not exe_name or "\\" in exe_name or exe_name.startswith("/"):
+            return None
+        rel_parts = Path(exe_name).parts
+        if not rel_parts or ".." in rel_parts:
+            return None
+        candidate = (vdir / exe_name).resolve()
+        if not candidate.is_relative_to(vdir) or not _is_executable_file(candidate):
+            return None
+        return str(candidate)
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def find_agy() -> str | None:
-    """Return the Antigravity CLI path if installed."""
+    """Return the Antigravity CLI path if installed locally or managed by pqshift/T3."""
     explicit = os.environ.get("PQSHIFT_AGY_BIN", "").strip()
     if explicit:
-        return shutil.which(explicit) or (explicit if os.path.isfile(explicit) else None)
-    return shutil.which("agy")
+        path = Path(explicit)
+        if path.is_absolute() or os.sep in explicit or (os.altsep and os.altsep in explicit):
+            return str(path) if path.is_file() else None
+        return _which_no_cwd(explicit)
+
+    for root in _pqshift_roots():
+        if found := _read_active_binary(root):
+            return found
+
+    if found := _which_no_cwd("agy"):
+        return found
+
+    for root in _t3_roots():
+        if found := _read_active_binary(root):
+            return found
+
+    return _which_no_cwd("antigravity")
+
+
+def is_headless() -> bool:
+    """Return True when running without an interactive desktop browser environment."""
+    if os.environ.get("PQSHIFT_HEADLESS") == "1" or os.environ.get("PQSHIFT_NO_BROWSER") == "1":
+        return True
+    if target.in_docker():
+        return True
+    if sys.platform != "win32" and sys.platform != "darwin":
+        return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_local_http: bool = False) -> None:
+        self.allow_local_http = allow_local_http
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_download_url(newurl, self.allow_local_http)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _validate_download_url(url: str, allow_local_http: bool = False) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and parsed.netloc:
+        return
+    if allow_local_http and parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return
+    raise AIError(f"Refusing unsafe Antigravity download URL: {url}")
+
+
+def _open_url(url: str, allow_local_http: bool = False):
+    _validate_download_url(url, allow_local_http)
+    opener = urllib.request.build_opener(_SafeRedirectHandler(allow_local_http))
+    req = urllib.request.Request(url, headers={"User-Agent": "pqshift/0.1.0"})
+    return opener.open(req, timeout=DOWNLOAD_TIMEOUT)
+
+
+def _extract_archive(archive_path: Path, suffix: str, unpack_dir: Path, cmd_rel: str) -> Path:
+    unpack_dir.mkdir(parents=True, exist_ok=True)
+    unpack_root = unpack_dir.resolve()
+    rel = Path(cmd_rel.lstrip("./\\"))
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise AIError("Invalid executable path in Antigravity manifest.")
+
+    if suffix.endswith((".tar.gz", ".tgz")):
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            for member in tf.getmembers():
+                dest = (unpack_root / member.name).resolve()
+                if not dest.is_relative_to(unpack_root):
+                    raise AIError("Antigravity archive contained an unsafe path.")
+                if member.issym() or member.islnk():
+                    raise AIError("Antigravity archive contained a disallowed link.")
+            tf.extractall(unpack_root, filter="data")
+        target_exe = (unpack_root / rel).resolve()
+    elif suffix.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, mode="r") as zf:
+            for info in zf.infolist():
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise AIError("Antigravity archive contained a disallowed symlink.")
+                dest = (unpack_root / info.filename).resolve()
+                if not dest.is_relative_to(unpack_root):
+                    raise AIError("Antigravity archive contained an unsafe path.")
+                if info.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        target_exe = (unpack_root / rel).resolve()
+    else:
+        target_exe = (unpack_root / rel.name).resolve()
+        shutil.move(str(archive_path), str(target_exe))
+
+    if not target_exe.is_relative_to(unpack_root) or not target_exe.is_file() or target_exe.is_symlink():
+        raise AIError("Installed Antigravity archive did not contain the expected binary.")
+    if sys.platform != "win32":
+        os.chmod(target_exe, 0o755)
+    return target_exe
+
+
+def install(
+    progress: Callable[[str], None] = lambda message: None,
+    force: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
+    """Download, SHA-256 verify, and install the official Antigravity ACP binary."""
+    explicit = os.environ.get("PQSHIFT_AGY_BIN", "").strip()
+    if explicit:
+        existing = find_agy()
+        if existing:
+            return Path(existing)
+        raise AIError(f"PQSHIFT_AGY_BIN is set to {explicit!r}, which does not exist.")
+
+    with _install_lock:
+        if not force and (existing := find_agy()):
+            return Path(existing)
+        if os.environ.get("PQSHIFT_NO_AUTO_DOWNLOAD") == "1" or os.environ.get("PQSHIFT_OFFLINE") == "1":
+            raise AIError("Antigravity CLI is not installed and auto-download is disabled.")
+
+        plat = _registry_platform()
+        registry_url = (os.environ.get("PQSHIFT_ACP_REGISTRY_URL") or ACP_REGISTRY_URL).strip()
+        allow_local = bool(os.environ.get("PQSHIFT_ACP_REGISTRY_URL")) and (
+            urllib.parse.urlsplit(registry_url).hostname in ("127.0.0.1", "localhost", "::1")
+        )
+
+        progress("Checking official Antigravity ACP release")
+        try:
+            with _open_url(registry_url, allow_local_http=allow_local) as resp:
+                raw_reg = resp.read(8 * 1024 * 1024)
+            registry = json.loads(raw_reg.decode("utf-8"))
+        except (OSError, ValueError, urllib.error.URLError) as error:
+            raise AIError(f"Could not fetch Antigravity ACP registry: {error}") from error
+
+        agents = registry if isinstance(registry, list) else registry.get("agents", [])
+        entry = next((a for a in agents if isinstance(a, dict) and a.get("id") == AGENT_ID), None)
+        if not entry:
+            raise AIError("Antigravity entry was not found in the ACP registry.")
+        binary_map = (entry.get("distribution") or {}).get("binary") or {}
+        spec = binary_map.get(plat)
+        if not isinstance(spec, dict):
+            raise AIError(f"No Antigravity ACP binary is published for {plat}.")
+
+        archive_url = str(spec.get("archive", ""))
+        expected_sha = str(spec.get("sha256", ""))
+        cmd_rel = str(spec.get("cmd", ""))
+        acp_args = [str(a) for a in (spec.get("args") or ["acp"])]
+        version = str(entry.get("version", "latest"))
+        if not SHA256_RE.fullmatch(expected_sha):
+            raise AIError("Antigravity manifest is missing a valid SHA-256 checksum.")
+        if not RELEASE_ID_RE.fullmatch(version):
+            version = "release"
+
+        base = target.home() / "tools" / AGENT_ID / plat
+        versions_dir = base / "versions"
+        versions_dir.mkdir(parents=True, exist_ok=True)
+        release_id = f"{version}-{expected_sha[:12].lower()}"
+        final_dir = versions_dir / release_id
+        if not force and (ready := _read_active_binary(base)) and Path(ready).is_relative_to(final_dir):
+            return Path(ready)
+
+        staging = base / f".staging-{os.getpid()}-{secrets.token_hex(4)}"
+        staging.mkdir(parents=True, exist_ok=True)
+        archive_path = staging / "download.bin"
+        unpack_dir = staging / "unpack"
+
+        try:
+            url_path = urllib.parse.urlsplit(archive_url).path.lower()
+            suffix = ".tar.gz" if url_path.endswith(".tar.gz") else ".tgz" if url_path.endswith(".tgz") else Path(url_path).suffix
+            progress("Downloading Antigravity CLI")
+            hasher = hashlib.sha256()
+            total_read = 0
+            last_pct = -1
+            with _open_url(archive_url, allow_local_http=allow_local) as resp, open(archive_path, "wb") as out:
+                content_len = resp.headers.get("Content-Length")
+                total_size = int(content_len) if content_len and content_len.isdigit() else 0
+                while True:
+                    if cancel_check and cancel_check():
+                        raise AIError("Antigravity download was cancelled.")
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > MAX_DOWNLOAD_BYTES:
+                        raise AIError("Antigravity download exceeded the 1 GiB safety limit.")
+                    hasher.update(chunk)
+                    out.write(chunk)
+                    if total_size > 0:
+                        pct = min(99, (total_read * 100) // total_size)
+                        if pct >= last_pct + 10:
+                            last_pct = pct
+                            progress(f"Downloading Antigravity CLI ({pct}%)")
+
+            progress("Verifying Antigravity download")
+            actual_sha = hasher.hexdigest().lower()
+            if not hmac.compare_digest(actual_sha, expected_sha.lower()):
+                raise AIError("Downloaded Antigravity binary failed SHA-256 verification.")
+
+            progress("Installing Antigravity CLI")
+            staged_exe = _extract_archive(archive_path, suffix, unpack_dir, cmd_rel)
+            rel_exe = staged_exe.relative_to(unpack_dir.resolve()).as_posix()
+            meta = {
+                "releaseId": release_id,
+                "version": version,
+                "sha256": actual_sha,
+                "executable": {"name": rel_exe, "bytes": staged_exe.stat().st_size},
+                "args": acp_args,
+            }
+            (unpack_dir / ".install-complete.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+            if final_dir.exists():
+                shutil.rmtree(final_dir, ignore_errors=True)
+            os.replace(unpack_dir, final_dir)
+            active_tmp = base / f".active.{secrets.token_hex(4)}.tmp"
+            active_tmp.write_text(json.dumps({"releaseId": release_id}, indent=2), encoding="utf-8")
+            os.replace(active_tmp, base / "active.json")
+            return final_dir / rel_exe
+        except (OSError, ValueError, urllib.error.URLError, tarfile.TarError, zipfile.BadZipFile) as error:
+            if isinstance(error, AIError):
+                raise
+            raise AIError(f"Could not install Antigravity CLI: {error}") from error
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _acp_args(exe: str) -> list[str]:
+    """Return ACP launch flags declared by the installed release, defaulting to ['acp']."""
+    resolved = Path(exe).resolve()
+    for parent in list(resolved.parents)[:3]:
+        meta_file = parent / ".install-complete.json"
+        if meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                args = meta.get("args")
+                if isinstance(args, list) and args and all(isinstance(a, str) for a in args) and args[0] == "acp":
+                    return args
+            except (OSError, ValueError):
+                pass
+            break
+    return ["acp"]
 
 
 def _launch_args(exe: str, *subargs: str) -> tuple[str, list[str]]:
@@ -199,10 +577,10 @@ async def _configure_session(
     )
     if effort_opt is not None:
         choices = _flatten_options(getattr(effort_opt, "options", []))
-        target = next((v for v, _ in choices if v.lower() == question.effort.lower()), None)
-        if target and target != getattr(effort_opt, "current_value", None):
+        target_val = next((v for v, _ in choices if v.lower() == question.effort.lower()), None)
+        if target_val and target_val != getattr(effort_opt, "current_value", None):
             await asyncio.wait_for(
-                conn.set_config_option(effort_opt.id, session.session_id, target), timeout=PROBE_TIMEOUT,
+                conn.set_config_option(effort_opt.id, session.session_id, target_val), timeout=PROBE_TIMEOUT,
             )
 
     mode_opt = find_opt(lambda o: (getattr(o, "category", None) or "").lower() == "mode" or o.id.lower() == "mode")
@@ -231,90 +609,482 @@ def _account_label(resp: s.AuthStatusResponse) -> str:
     return getattr(active, "email", None) or getattr(active, "label", None) or getattr(active, "name", "") or ""
 
 
+def _read_stderr_tail(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+        return text[-400:] if text else ""
+    except OSError:
+        return ""
+
+
 async def _probe_async(exe: str) -> AIStatus:
-    cmd, args = _launch_args(exe, "acp")
+    cmd, args = _launch_args(exe, *_acp_args(exe))
     with tempfile.TemporaryDirectory(prefix="pqshift-acp-probe-", ignore_cleanup_errors=True) as temp_dir:
+        stderr_path = Path(temp_dir) / "stderr.log"
         client = _RestrictedClient()
         try:
-            async with acp.spawn_agent_process(
-                client, cmd, *args, env=_clean_env(), cwd=temp_dir,
-                transport_kwargs={"limit": STREAM_LIMIT, "stderr": subprocess.DEVNULL},
-            ) as (conn, _proc):
-                await asyncio.wait_for(
-                    conn.initialize(
-                        acp.PROTOCOL_VERSION,
-                        client_capabilities=s.ClientCapabilities(fs=None, terminal=False, auth=None),
-                        client_info=s.Implementation(name="pqshift", version="0.1.0"),
-                    ),
-                    timeout=PROBE_TIMEOUT,
-                )
-                try:
-                    auth = await asyncio.wait_for(conn.auth_status(), timeout=PROBE_TIMEOUT)
-                    if auth.state in ("authenticated", "not_required"):
-                        return AIStatus("antigravity", "Antigravity (Google)", True, True, account=_account_label(auth))
-                    if auth.state == "unauthenticated":
-                        return AIStatus(
-                            "antigravity", "Antigravity (Google)", True, False,
-                            message="Sign in with your Google Account (`pqshift login` or `agy login`) to use AI.",
-                        )
-                except acp.RequestError as error:
-                    if error.code == -32000:
-                        return AIStatus(
-                            "antigravity", "Antigravity (Google)", True, False,
-                            message="Sign in with your Google Account (`pqshift login` or `agy login`) to use AI.",
-                        )
-                    if error.code != -32601:
+            with open(stderr_path, "wb") as stderr_file:
+                async with acp.spawn_agent_process(
+                    client, cmd, *args, env=_clean_env(), cwd=temp_dir,
+                    transport_kwargs={"limit": STREAM_LIMIT, "stderr": stderr_file},
+                ) as (conn, _proc):
+                    await asyncio.wait_for(
+                        conn.initialize(
+                            acp.PROTOCOL_VERSION,
+                            client_capabilities=s.ClientCapabilities(fs=None, terminal=False, auth=None),
+                            client_info=s.Implementation(name="pqshift", version="0.1.0"),
+                        ),
+                        timeout=PROBE_TIMEOUT,
+                    )
+                    try:
+                        auth = await asyncio.wait_for(conn.auth_status(), timeout=PROBE_TIMEOUT)
+                        if auth.state in ("authenticated", "not_required"):
+                            return AIStatus("antigravity", "Antigravity (Google)", True, True, account=_account_label(auth))
+                        if auth.state == "unauthenticated":
+                            return AIStatus(
+                                "antigravity", "Antigravity (Google)", True, False,
+                                message="Sign in with your Google Account (pqshift login or Web UI) to use AI.",
+                            )
+                    except acp.RequestError as error:
+                        if error.code == -32000:
+                            return AIStatus(
+                                "antigravity", "Antigravity (Google)", True, False,
+                                message="Sign in with your Google Account (pqshift login or Web UI) to use AI.",
+                            )
+                        if error.code != -32601:
+                            raise
+                    # Fallback if agent does not implement auth/status: test session creation.
+                    try:
+                        await asyncio.wait_for(conn.new_session(cwd=temp_dir, mcp_servers=[]), timeout=PROBE_TIMEOUT)
+                        return AIStatus("antigravity", "Antigravity (Google)", True, True)
+                    except acp.RequestError as error:
+                        if error.code == -32000:
+                            return AIStatus(
+                                "antigravity", "Antigravity (Google)", True, False,
+                                message="Sign in with your Google Account (pqshift login or Web UI) to use AI.",
+                            )
                         raise
-                # Fallback if agent does not implement auth/status: test session creation.
-                try:
-                    await asyncio.wait_for(conn.new_session(cwd=temp_dir, mcp_servers=[]), timeout=PROBE_TIMEOUT)
-                    return AIStatus("antigravity", "Antigravity (Google)", True, True)
-                except acp.RequestError as error:
-                    if error.code == -32000:
-                        return AIStatus(
-                            "antigravity", "Antigravity (Google)", True, False,
-                            message="Sign in with your Google Account (`pqshift login` or `agy login`) to use AI.",
-                        )
-                    raise
         except TimeoutError:
             return AIStatus("antigravity", "Antigravity (Google)", True, False, message="Timed out checking Antigravity login.")
         except (OSError, acp.RequestError) as error:
-            return AIStatus("antigravity", "Antigravity (Google)", True, False, message=f"Antigravity ACP check failed: {error}")
+            detail = _read_stderr_tail(stderr_path) or str(error)
+            return AIStatus("antigravity", "Antigravity (Google)", True, False, message=f"Antigravity ACP check failed: {detail}")
 
 
 def probe() -> AIStatus:
-    """Detect whether `agy` is installed and signed into a Google Account."""
+    """Detect whether `agy` is available and signed into a Google Account."""
     exe = find_agy()
     if not exe:
         return AIStatus(
             "antigravity", "Antigravity (Google)", False, False,
-            message="Antigravity CLI (agy) is not installed. Install it from https://antigravity.google",
+            message="Antigravity CLI is not set up yet. Click Set up and Sign in with Google, or run pqshift login.",
         )
     return _run_coro(_probe_async(exe))
 
 
-def login(no_browser: bool = False) -> AIStatus:
-    """Run interactive Google Account sign-in via the official Antigravity CLI."""
-    exe = find_agy()
-    if not exe:
-        raise AIError("Antigravity CLI (agy) is not installed. Install it from https://antigravity.google")
-    subargs = ("login", "--no-browser") if no_browser else ("login",)
-    cmd, args = _launch_args(exe, *subargs)
+def _valid_oauth_url(raw: str) -> str:
+    cleaned = raw.strip().rstrip(").,;]>")
+    parsed = urllib.parse.urlsplit(cleaned)
     try:
-        res = subprocess.run([cmd, *args], env=_clean_env(), timeout=300)
-        if res.returncode != 0 and not no_browser:
-            cmd2, args2 = _launch_args(exe, "acp", "--login")
-            res = subprocess.run([cmd2, *args2], env=_clean_env(), timeout=300)
-    except subprocess.TimeoutExpired:
-        raise AIError("Google sign-in timed out after 5 minutes.") from None
-    except OSError as error:
-        raise AIError(f"Could not start Antigravity CLI: {error}") from error
-    if res.returncode != 0:
-        raise AIError("Google sign-in did not complete.")
-    st = probe()
-    if not st.logged_in:
-        raise AuthRequiredError(st.message or "Google sign-in did not complete.")
-    return st
+        port = parsed.port
+    except ValueError:
+        return ""
+    if parsed.scheme == "https" and parsed.hostname == OAUTH_HOST and not parsed.username and not parsed.password and port is None:
+        return cleaned
+    return ""
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, 15)
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, 9)
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def _format_login_error(text: str) -> str:
+    low = text.lower()
+    if any(tok in low for tok in ("429", "rate limit", "too many requests", "resource exhausted")):
+        return "Google rate limit reached during sign-in. Wait a moment and try again."
+    if "invalid_grant" in low or "expired" in low or "invalid authorization code" in low:
+        return "Authorization code was rejected or expired. Start sign-in again."
+    if "no authorization code" in low:
+        return "Google sign-in was cancelled before an authorization code was submitted."
+    clean = ANSI_ESCAPE.sub("", text).strip()
+    clean = ANY_HTTP_URL.sub("[sign-in link]", clean)
+    last = clean.splitlines()[-1].strip() if clean else ""
+    return last or "Google sign-in did not complete."
+
+
+class LoginSession:
+    """Thread-safe subprocess driver for browser or `--no-browser` URL-and-code Google login."""
+
+    def __init__(
+        self,
+        exe: str,
+        no_browser: bool = True,
+        on_update: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self.login_id = secrets.token_urlsafe(16)
+        self.exe = exe
+        self.mode = "code" if no_browser else "browser"
+        self.on_update = on_update
+        self._lock = threading.Lock()
+        self._done_event = threading.Event()
+        self._url_event = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._cancelled = False
+        self._phase = "starting"
+        self._auth_url = ""
+        self._message = "Starting Google sign-in..."
+        self._error = ""
+        self._code_submitted = False
+        self._status: AIStatus | None = None
+        self._stderr_tail = ""
+        self._stdout_tail = ""
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "login_id": self.login_id,
+                "running": self._phase in ("installing", "starting", "browser_waiting", "awaiting_code", "verifying"),
+                "phase": self._phase,
+                "mode": self.mode,
+                "auth_url": self._auth_url,
+                "message": self._message,
+                "code_submitted": self._code_submitted,
+                "error": self._error,
+            }
+
+    def _emit(self) -> None:
+        if self.on_update:
+            self.on_update(self.snapshot())
+
+    def start(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+        with _sessions_lock:
+            _active_sessions.add(self)
+        subargs = ("login", "--no-browser") if self.mode == "code" else ("login",)
+        cmd, args = _launch_args(self.exe, *subargs)
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": 0,
+            "env": _clean_env(),
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            proc = subprocess.Popen([cmd, *args], **popen_kwargs)
+        except OSError as error:
+            with _sessions_lock:
+                _active_sessions.discard(self)
+            self._finish_error(f"Could not start Antigravity CLI: {error}")
+            return
+
+        emit_needed = False
+        with self._lock:
+            self._proc = proc
+            if self._cancelled:
+                _kill_process_tree(proc)
+                with _sessions_lock:
+                    _active_sessions.discard(self)
+                return
+            if self.mode == "browser":
+                self._phase = "browser_waiting"
+                self._message = "Waiting for Google sign-in in your browser..."
+                emit_needed = True
+        if emit_needed:
+            self._emit()
+
+        self._stdout_thread = threading.Thread(target=self._watch_stream, args=(proc.stdout, True), daemon=True)
+        self._stderr_thread = threading.Thread(target=self._watch_stream, args=(proc.stderr, False), daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+        threading.Thread(target=self._supervise, daemon=True).start()
+
+    def _watch_stream(self, stream, is_stdout: bool) -> None:
+        if not stream:
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        fd = stream.fileno()
+        raw_buf = ""
+
+        def scan(eof: bool = False) -> None:
+            cleaned = ANSI_ESCAPE.sub("", raw_buf)
+            changed = False
+            with self._lock:
+                if is_stdout:
+                    self._stdout_tail = cleaned[-1024:]
+                else:
+                    self._stderr_tail = cleaned[-1024:]
+                if not self._auth_url:
+                    match = GOOGLE_OAUTH_URL.search(cleaned)
+                    # Wait until whitespace/delimiter or EOF so a 4 KiB read split cannot truncate the URL.
+                    if match and (eof or match.end() < len(cleaned)):
+                        if valid := _valid_oauth_url(match.group(0)):
+                            self._auth_url = valid
+                            self.mode = "code"
+                            if self._phase in ("starting", "browser_waiting"):
+                                self._phase = "awaiting_code"
+                                self._message = "Open the Google link, sign in, then paste the code or callback URL."
+                            self._url_event.set()
+                            changed = True
+            if changed:
+                self._emit()
+
+        try:
+            while True:
+                data = os.read(fd, 4096)
+                if not data:
+                    break
+                raw_buf = (raw_buf + decoder.decode(data, final=False))[-16384:]
+                scan(eof=False)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                raw_buf = (raw_buf + tail)[-16384:]
+            scan(eof=True)
+        except OSError:
+            pass
+
+    def _supervise(self) -> None:
+        proc = self._proc
+        if not proc:
+            return
+        try:
+            deadline = time.monotonic() + LOGIN_TIMEOUT
+            url_deadline = time.monotonic() + URL_WAIT_TIMEOUT
+            exchange_deadline: float | None = None
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    for reader in (self._stdout_thread, self._stderr_thread):
+                        if reader is not None:
+                            reader.join(timeout=0.5)
+                    if self._cancelled:
+                        self._finish_cancelled()
+                    elif rc == 0:
+                        self._finish_success()
+                    else:
+                        with self._lock:
+                            err_text = self._stderr_tail.strip() or self._stdout_tail.strip()
+                        self._finish_error(_format_login_error(err_text))
+                    return
+
+                now = time.monotonic()
+                with self._lock:
+                    phase = self._phase
+                    has_url = bool(self._auth_url)
+                    if phase == "verifying" and exchange_deadline is None:
+                        exchange_deadline = now + EXCHANGE_TIMEOUT
+
+                if self._cancelled:
+                    _kill_process_tree(proc)
+                    self._finish_cancelled()
+                    return
+                if self.mode == "code" and not has_url and now > url_deadline:
+                    _kill_process_tree(proc)
+                    self._finish_error("Antigravity did not print a Google sign-in link.")
+                    return
+                if exchange_deadline is not None and now > exchange_deadline:
+                    _kill_process_tree(proc)
+                    self._finish_error("Timed out verifying the authorization code.")
+                    return
+                if now > deadline:
+                    _kill_process_tree(proc)
+                    self._finish_error("Google sign-in timed out after 5 minutes.")
+                    return
+                time.sleep(0.1)
+        finally:
+            with _sessions_lock:
+                _active_sessions.discard(self)
+
+    def _finish_success(self) -> None:
+        try:
+            st = probe()
+        except Exception as error:
+            self._finish_error(f"Could not verify Google login: {error}")
+            return
+        if not st.logged_in:
+            self._finish_error(st.message or "Google sign-in did not complete.")
+            return
+        with self._lock:
+            if self._cancelled or self._phase in ("done", "error", "cancelled"):
+                return
+            self._status = st
+            self._phase = "done"
+            self._auth_url = ""
+            self._message = f"Signed in as {st.account}." if st.account else "Signed in with Google."
+            self._error = ""
+        self._url_event.set()
+        self._done_event.set()
+        self._emit()
+
+    def _finish_error(self, message: str) -> None:
+        with self._lock:
+            if self._phase in ("done", "cancelled"):
+                return
+            self._phase = "error"
+            self._auth_url = ""
+            self._error = message
+            self._message = message
+        self._url_event.set()
+        self._done_event.set()
+        self._emit()
+
+    def _finish_cancelled(self) -> None:
+        with self._lock:
+            if self._phase in ("done", "cancelled"):
+                return
+            self._phase = "cancelled"
+            self._auth_url = ""
+            self._error = ""
+            self._message = "Google sign-in cancelled."
+        self._url_event.set()
+        self._done_event.set()
+        self._emit()
+
+    def wait_for_url(self, timeout: float = URL_WAIT_TIMEOUT) -> str:
+        self._url_event.wait(timeout=timeout)
+        snap = self.snapshot()
+        if snap["phase"] == "error":
+            raise AIError(snap["error"])
+        return snap["auth_url"]
+
+    def submit_code(self, code: str) -> None:
+        if any(ch in code for ch in ("\r", "\n", "\x00")):
+            raise AIError("Authorization code must be a single line.")
+        cleaned = code.strip()
+        if not cleaned:
+            raise AIError("Paste the authorization code or callback URL first.")
+        proc = self._proc
+        with self._lock:
+            if self._phase != "awaiting_code" or self._code_submitted:
+                raise AIError("Sign-in is not waiting for an authorization code.")
+            if not proc or proc.poll() is not None or not proc.stdin:
+                raise AIError("Sign-in session has already ended. Start again.")
+            self._code_submitted = True
+            self._phase = "verifying"
+            self._message = "Completing Google sign-in..."
+        self._emit()
+        try:
+            proc.stdin.write(f"{cleaned}\n".encode("utf-8"))
+            proc.stdin.flush()
+            proc.stdin.close()
+        except (OSError, ValueError) as error:
+            self._finish_error(f"Could not deliver code to Antigravity CLI: {error}")
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        proc = self._proc
+        if proc:
+            _kill_process_tree(proc)
+        self._finish_cancelled()
+
+    def wait(self, timeout: float = LOGIN_TIMEOUT + 10.0) -> AIStatus:
+        if not self._done_event.wait(timeout=timeout):
+            self.cancel()
+            raise AIError("Google sign-in timed out after 5 minutes.")
+        with self._lock:
+            if self._phase == "done" and self._status is not None:
+                return self._status
+            if self._phase == "cancelled":
+                raise AIError("Google sign-in was cancelled.")
+            raise AuthRequiredError(self._error or "Google sign-in did not complete.")
+
+
+def cancel_active_logins() -> None:
+    """Terminate any running LoginSession child processes cleanly."""
+    with _sessions_lock:
+        sessions = list(_active_sessions)
+    for session in sessions:
+        session.cancel()
+
+
+def login(
+    no_browser: bool | None = None,
+    progress: Callable[[str], None] = lambda message: None,
+    code_provider: Callable[[str], str] | None = None,
+) -> AIStatus:
+    """Run interactive Google Account sign-in, auto-installing `agy` if missing."""
+    exe = find_agy() or str(install(progress=progress))
+    use_code = is_headless() if no_browser is None else no_browser
+    if not use_code:
+        cmd, args = _launch_args(exe, "login")
+        try:
+            res = subprocess.run([cmd, *args], env=_clean_env(), timeout=LOGIN_TIMEOUT)
+            if res.returncode != 0:
+                cmd2, args2 = _launch_args(exe, "acp", "--login")
+                res = subprocess.run([cmd2, *args2], env=_clean_env(), timeout=LOGIN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise AIError("Google sign-in timed out after 5 minutes.") from None
+        except OSError as error:
+            raise AIError(f"Could not start Antigravity CLI: {error}") from error
+        if res.returncode != 0:
+            raise AIError("Google sign-in did not complete.")
+        st = probe()
+        if not st.logged_in:
+            raise AuthRequiredError(st.message or "Google sign-in did not complete.")
+        return st
+
+    session = LoginSession(exe, no_browser=True)
+    session.start()
+    try:
+        url = session.wait_for_url(timeout=URL_WAIT_TIMEOUT)
+        if not url:
+            snap = session.snapshot()
+            if snap["phase"] == "done":
+                return session.wait()
+            raise AIError(snap["error"] or "Antigravity did not provide a Google sign-in link.")
+        if code_provider is not None:
+            code = code_provider(url)
+        else:
+            if not sys.stdin.isatty():
+                session.cancel()
+                raise AIError("Interactive terminal or web UI is needed to paste the Google authorization code.")
+            print(f"\nOpen this URL in a browser to sign in with Google:\n\n  {url}\n", flush=True)
+            code = input("Paste the authorization code (or full callback URL): ")
+        session.submit_code(code)
+        return session.wait()
+    except BaseException:
+        session.cancel()
+        raise
 
 
 def _extract_json(text: str) -> Any:
@@ -386,88 +1156,96 @@ def _format_prompt(question: Question, use_system_field: bool) -> str:
 
 
 async def _ask_once_async(exe: str, question: Question, forced_model: str = "") -> tuple[dict, str]:
-    cmd, args = _launch_args(exe, "acp")
+    cmd, args = _launch_args(exe, *_acp_args(exe))
     with tempfile.TemporaryDirectory(prefix="pqshift-acp-", ignore_cleanup_errors=True) as temp_dir:
+        stderr_path = Path(temp_dir) / "stderr.log"
         client = _RestrictedClient()
-        async with acp.spawn_agent_process(
-            client, cmd, *args, env=_clean_env(), cwd=temp_dir,
-            transport_kwargs={"limit": STREAM_LIMIT, "stderr": subprocess.DEVNULL},
-        ) as (conn, _proc):
-            init = await asyncio.wait_for(
-                conn.initialize(
-                    acp.PROTOCOL_VERSION,
-                    client_capabilities=s.ClientCapabilities(fs=None, terminal=False, auth=None),
-                    client_info=s.Implementation(name="pqshift", version="0.1.0"),
-                ),
-                timeout=PROBE_TIMEOUT,
-            )
-            supports_sys = bool(getattr(getattr(init.agent_capabilities, "session_capabilities", None), "system_prompt", None))
-            session_kwargs: dict[str, Any] = {"cwd": temp_dir, "mcp_servers": []}
-            if supports_sys and question.system:
-                session_kwargs["system_prompt"] = s.SystemPrompt(
-                    mode="append",
-                    content=[s.TextContentBlock(type="text", text=question.system)],
-                )
-            try:
-                session = await asyncio.wait_for(conn.new_session(**session_kwargs), timeout=PROBE_TIMEOUT)
-            except acp.RequestError as error:
-                if error.code == -32000:
-                    raise AuthRequiredError("Sign in with your Google Account (`pqshift login`) to use Antigravity.") from error
-                raise
-            client.session_id = session.session_id
-            resolved = await _configure_session(conn, session, question, forced_model)
-
-            text = _format_prompt(question, supports_sys)
-            for repair_turn in range(2):
-                client.chunks.clear()
-                prompt_task = asyncio.create_task(
-                    conn.prompt(session.session_id, [s.TextContentBlock(type="text", text=text)])
-                )
-                abort_task = asyncio.create_task(client.abort_event.wait())
-                try:
-                    done, pending = await asyncio.wait(
-                        {prompt_task, abort_task}, timeout=PROMPT_TIMEOUT, return_when=asyncio.FIRST_COMPLETED,
+        try:
+            with open(stderr_path, "wb") as stderr_file:
+                async with acp.spawn_agent_process(
+                    client, cmd, *args, env=_clean_env(), cwd=temp_dir,
+                    transport_kwargs={"limit": STREAM_LIMIT, "stderr": stderr_file},
+                ) as (conn, _proc):
+                    init = await asyncio.wait_for(
+                        conn.initialize(
+                            acp.PROTOCOL_VERSION,
+                            client_capabilities=s.ClientCapabilities(fs=None, terminal=False, auth=None),
+                            client_info=s.Implementation(name="pqshift", version="0.1.0"),
+                        ),
+                        timeout=PROBE_TIMEOUT,
                     )
-                    for task in pending:
-                        task.cancel()
-                    if abort_task in done and client.tool_attempted:
-                        try:
-                            await conn.cancel(session.session_id)
-                        except Exception:
-                            pass
-                        raise AIError(f"Antigravity attempted a disallowed tool call ({client.tool_attempted}) and was stopped.")
-                    if prompt_task not in done:
-                        try:
-                            await conn.cancel(session.session_id)
-                        except Exception:
-                            pass
-                        raise AIError("Antigravity did not answer within 15 minutes.")
-                    resp = prompt_task.result()
-                finally:
-                    for task in (prompt_task, abort_task):
-                        if not task.done():
-                            task.cancel()
-                if client.tool_attempted:
-                    raise AIError(f"Antigravity attempted a disallowed tool call ({client.tool_attempted}) and was stopped.")
-                if resp.stop_reason != "end_turn":
-                    raise AIError(f"Antigravity stopped without a usable answer: {resp.stop_reason}.")
+                    supports_sys = bool(getattr(getattr(init.agent_capabilities, "session_capabilities", None), "system_prompt", None))
+                    session_kwargs: dict[str, Any] = {"cwd": temp_dir, "mcp_servers": []}
+                    if supports_sys and question.system:
+                        session_kwargs["system_prompt"] = s.SystemPrompt(
+                            mode="append",
+                            content=[s.TextContentBlock(type="text", text=question.system)],
+                        )
+                    try:
+                        session = await asyncio.wait_for(conn.new_session(**session_kwargs), timeout=PROBE_TIMEOUT)
+                    except acp.RequestError as error:
+                        if error.code == -32000:
+                            raise AuthRequiredError("Sign in with your Google Account (pqshift login) to use Antigravity.") from error
+                        raise
+                    client.session_id = session.session_id
+                    resolved = await _configure_session(conn, session, question, forced_model)
 
-                raw = "".join(client.chunks)
-                try:
-                    parsed = _extract_json(raw)
-                    errors = _validate_schema(parsed, question.schema)
-                    if not errors:
-                        return parsed, resolved
-                    problem = "; ".join(errors[:5])
-                except ValueError as err:
-                    problem = str(err)
+                    text = _format_prompt(question, supports_sys)
+                    for repair_turn in range(2):
+                        client.chunks.clear()
+                        prompt_task = asyncio.create_task(
+                            conn.prompt(session.session_id, [s.TextContentBlock(type="text", text=text)])
+                        )
+                        abort_task = asyncio.create_task(client.abort_event.wait())
+                        try:
+                            done, pending = await asyncio.wait(
+                                {prompt_task, abort_task}, timeout=PROMPT_TIMEOUT, return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for task in pending:
+                                task.cancel()
+                            if abort_task in done and client.tool_attempted:
+                                try:
+                                    await conn.cancel(session.session_id)
+                                except Exception:
+                                    pass
+                                raise AIError(f"Antigravity attempted a disallowed tool call ({client.tool_attempted}) and was stopped.")
+                            if prompt_task not in done:
+                                try:
+                                    await conn.cancel(session.session_id)
+                                except Exception:
+                                    pass
+                                raise AIError("Antigravity did not answer within 15 minutes.")
+                            resp = prompt_task.result()
+                        finally:
+                            for task in (prompt_task, abort_task):
+                                if not task.done():
+                                    task.cancel()
+                        if client.tool_attempted:
+                            raise AIError(f"Antigravity attempted a disallowed tool call ({client.tool_attempted}) and was stopped.")
+                        if resp.stop_reason != "end_turn":
+                            raise AIError(f"Antigravity stopped without a usable answer: {resp.stop_reason}.")
 
-                if repair_turn == 1:
-                    raise AIError(f"Antigravity's reply did not match the expected JSON format: {problem}")
-                text = (
-                    f"Your previous reply failed JSON validation: {problem}\n"
-                    "Return ONLY a single valid raw JSON object matching the required schema, with no markdown fences."
-                )
+                        raw = "".join(client.chunks)
+                        try:
+                            parsed = _extract_json(raw)
+                            errors = _validate_schema(parsed, question.schema)
+                            if not errors:
+                                return parsed, resolved
+                            problem = "; ".join(errors[:5])
+                        except ValueError as err:
+                            problem = str(err)
+
+                        if repair_turn == 1:
+                            raise AIError(f"Antigravity's reply did not match the expected JSON format: {problem}")
+                        text = (
+                            f"Your previous reply failed JSON validation: {problem}\n"
+                            "Return ONLY a single valid raw JSON object matching the required schema, with no markdown fences."
+                        )
+        except OSError as error:
+            detail = _read_stderr_tail(stderr_path)
+            if detail:
+                raise OSError(f"{error}: {detail}") from error
+            raise
     raise AIError("Antigravity did not return a response.")
 
 
@@ -480,7 +1258,7 @@ def ask_antigravity(question: Question) -> dict:
     """Ask Antigravity over official ACP (`agy acp`) using the user's Google login."""
     exe = find_agy()
     if not exe:
-        raise AIError("Antigravity CLI (agy) is not installed. Install it from https://antigravity.google")
+        raise AIError("Antigravity CLI is not set up yet. Run pqshift login or sign in from the Web UI.")
 
     models_to_try = [""]
     if not question.model and question.tier == "strong" and os.environ.get("PQSHIFT_NO_FALLBACK") != "1":
@@ -497,7 +1275,7 @@ def ask_antigravity(question: Question) -> dict:
                 raise AIError("Antigravity timed out while starting or configuring the session.") from None
             except acp.RequestError as error:
                 if error.code == -32000:
-                    raise AuthRequiredError("Sign in with your Google Account (`pqshift login`) to use Antigravity.") from error
+                    raise AuthRequiredError("Sign in with your Google Account (pqshift login) to use Antigravity.") from error
                 if _is_rate_limit(error):
                     if delay is not None:
                         time.sleep(delay)
@@ -510,3 +1288,19 @@ def ask_antigravity(question: Question) -> dict:
             except OSError as error:
                 raise AIError(f"Could not start Antigravity ACP: {error}") from error
     raise AIError("Antigravity rate limit reached. Try again in a few minutes.")
+
+
+if __name__ == "__main__":
+    if "--install" in sys.argv:
+        has_link = "--link" in sys.argv
+        installed = install(progress=lambda m: print(m, flush=True), force=has_link)
+        if has_link:
+            idx = sys.argv.index("--link")
+            if idx + 1 < len(sys.argv):
+                link_path = Path(sys.argv[idx + 1])
+                if link_path.resolve() != installed.resolve():
+                    link_path.parent.mkdir(parents=True, exist_ok=True)
+                    if link_path.exists() or link_path.is_symlink():
+                        link_path.unlink()
+                    os.symlink(installed, link_path)
+        print(installed)

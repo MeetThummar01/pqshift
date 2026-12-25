@@ -13,11 +13,16 @@ GITHUB = re.compile(
     r"^(?:https?://(?:www\.)?|git@|ssh://git@)?github\.com[/:]([A-Za-z0-9][\w-]*)/(\w[\w.-]*?)(?:\.git)?(?:/(?:tree|blob)/([^/?#]+)(?:/([^?#]*))?)?(?:[/?#].*)?$"
 )
 CLONE_TIMEOUT = 600
-SAMPLE = Path(__file__).resolve().parent.parent / "sample_bank"
+SAMPLE = Path(os.environ["PQSHIFT_SAMPLE_DIR"]).resolve() if os.environ.get("PQSHIFT_SAMPLE_DIR") else Path(__file__).resolve().parent.parent / "sample_bank"
 
 
 class TargetError(Exception):
     pass
+
+
+def in_docker() -> bool:
+    """Return True when running inside a Linux/OCI container."""
+    return os.environ.get("PQSHIFT_DOCKER") == "1" or Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 
 
 def home() -> Path:
@@ -53,9 +58,16 @@ def open_project(target: str, run_tests: bool | None = None, progress=lambda mes
         return project
     root = Path(target).expanduser()
     if not root.is_dir():
-        raise TargetError(f"{target} is not a folder or a GitHub link such as https://github.com/owner/project.")
-    ours = root.resolve() == SAMPLE
-    return config.load(root, run_tests=ours if run_tests is None else run_tests)
+        extra = " In Docker, mount the folder at /workspace or paste a GitHub link." if in_docker() else ""
+        raise TargetError(f"{target} is not a folder or a GitHub link such as https://github.com/owner/project.{extra}")
+    resolved = root.resolve()
+    ours = resolved == SAMPLE
+    workspace_root = os.environ.get("PQSHIFT_WORKSPACE_ROOT", "").strip()
+    if workspace_root and not ours:
+        allowed = Path(workspace_root).resolve()
+        if not resolved.is_relative_to(allowed):
+            raise TargetError(f"Only folders under {allowed}, the sample bank, or GitHub links can be opened in this container.")
+    return config.load(resolved, run_tests=ours if run_tests is None else run_tests)
 
 
 def diff_project(target: str) -> str:
@@ -63,7 +75,7 @@ def diff_project(target: str) -> str:
     project = open_project(target)
     if not (project.root / ".git").exists():
         raise TargetError(f"{project.root} is not a git repository.")
-    res = _git("-C", str(project.root), "diff")
+    res = _git("-C", str(project.root), "diff", "--no-ext-diff")
     if res.returncode:
         raise TargetError(res.stderr.strip() or "Could not run git diff.")
     return res.stdout

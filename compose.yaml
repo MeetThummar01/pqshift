@@ -1,0 +1,26 @@
+services:
+  pqshift:
+    build:
+      context: .
+      args:
+        INSTALL_AGY: ${INSTALL_AGY:-1}
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    ports:
+      - "127.0.0.1:8420:8420"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,exec,size=1g
+    volumes:
+      - pqshift-data:/data
+      - ${PQSHIFT_WORKSPACE:-./sample_bank}:/workspace
+    environment:
+      PQSHIFT_MODEL: ${PQSHIFT_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+volumes:
+  pqshift-data:

@@ -2,13 +2,14 @@
 
 import argparse
 import difflib
+import os
 import sys
 from pathlib import Path
 
 from pqshift import antigravity, plan, review, target
 from pqshift.workspace import ERRORS, Workspace
 
-COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "login")
+COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login")
 AI = ["auto", "antigravity", "agy", "api", "claude-code", "off"]
 
 
@@ -67,6 +68,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--model", default="", help="Model override (default: built-in selection)")
 
     web = add("web", "scan a project and open the review page (the default)", needs_target=False)
+    web.add_argument("--host", default=os.environ.get("PQSHIFT_HOST") or "127.0.0.1", help="bind address (default: 127.0.0.1)")
     web.add_argument("--port", type=int, default=8420)
     web.add_argument("--no-browser", action="store_true", help="print the address instead of opening it")
     add_ai(web)
@@ -90,8 +92,10 @@ def _parser() -> argparse.ArgumentParser:
     add("diff", "print the git diff of approved changes")
     reset = add("reset", "discard approved edits in a cached GitHub clone and sync upstream")
     reset.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    setup_cmd = commands.add_parser("setup", help="download and verify Antigravity CLI", description="Download and verify the official Antigravity ACP binary.")
+    setup_cmd.add_argument("--force", action="store_true", help="re-download even if already installed")
     sign_in = commands.add_parser("login", help="sign in with your Google Account via Antigravity", description="Sign in with your Google Account via Antigravity.")
-    sign_in.add_argument("--no-browser", action="store_true", help="use terminal code flow instead of opening a browser")
+    sign_in.add_argument("--no-browser", action="store_true", help="use terminal link-and-code flow instead of opening a browser")
     return parser
 
 
@@ -100,14 +104,20 @@ def _say(message: str) -> None:
 
 
 def _run(args) -> int:
+    if args.command == "setup":
+        exe = antigravity.install(progress=_say, force=args.force)
+        print(f"Antigravity CLI ready at {exe}. Next: pqshift login")
+        return 0
     if args.command == "login":
-        st = antigravity.login(no_browser=args.no_browser)
+        no_browser = True if args.no_browser else None
+        st = antigravity.login(no_browser=no_browser, progress=_say)
         print(f"Signed in with Antigravity ({st.account})." if st.account else "Signed in with Antigravity.")
         return 0
     if args.command == "web":
         from pqshift.web.app import serve
 
-        serve(args.target, args.port, args.ai, open_browser=not args.no_browser, model=args.model)
+        no_browser = args.no_browser or os.environ.get("PQSHIFT_NO_BROWSER") == "1"
+        serve(args.target, args.port, args.ai, open_browser=not no_browser, model=args.model, host=args.host)
         return 0
     if args.command in ("scan", "plan", "draft"):
         space = Workspace(args.target, args.ai, getattr(args, "run_tests", None), _say, model=args.model)
