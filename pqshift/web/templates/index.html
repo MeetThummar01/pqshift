@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="token" content="{{ token }}">
+  <title>{{ project }} encryption review</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="top">
+    <h1>Quantum-safe upgrades <span>{{ project }}</span></h1>
+    <p id="counts" aria-live="polite">Scanning the code</p>
+  </header>
+  <p id="notice" class="notice" role="alert" hidden></p>
+  <main>
+    <nav id="queue" aria-label="Files to fix, most urgent first"></nav>
+    <section id="detail" aria-live="off"></section>
+  </main>
+  <details class="log">
+    <summary id="log-title">Decision log</summary>
+    <div class="scroll"><table id="log"></table></div>
+  </details>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

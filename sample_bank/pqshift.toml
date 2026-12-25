@@ -1,0 +1,81 @@
+# pqshift settings for this project.
+
+[project]
+source = ["bank"]
+test_command = ["{python}", "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]
+
+[policy]
+encryption = "ML-KEM-768"     # FIPS 203. ML-KEM-1024 if you must meet CNSA 2.0
+signatures = "ML-DSA-65"      # FIPS 204. ML-DSA-87 if you must meet CNSA 2.0
+quantum_year = 2035           # planning assumption: when RSA and ECC stop being safe
+migration_years = 2           # how long a fix takes to reach production
+
+# What each part of the bank protects. The ranking comes from these entries.
+#
+# sensitivity    restricted | confidential | internal | public
+# protect_years  how long the data must stay secret, or a signature must stay trustworthy
+# exposure       external (crosses the internet) | partner (shared with another firm) | internal
+# stored         true if records saved under the old encryption must stay readable
+
+[[asset]]
+path = "bank/kyc.py"
+data = "Passports and identity documents"
+sensitivity = "restricted"
+protect_years = 25
+exposure = "external"
+stored = true
+owner = "Onboarding"
+
+[[asset]]
+path = "bank/card_vault.py"
+data = "Full card numbers"
+sensitivity = "restricted"
+protect_years = 5
+exposure = "internal"
+stored = true
+owner = "Cards"
+
+[[asset]]
+path = "bank/interbank.py"
+data = "Session keys for payment files sent to partner banks"
+sensitivity = "restricted"
+protect_years = 10
+exposure = "partner"
+stored = false
+owner = "Payments"
+
+[[asset]]
+path = "bank/statements.py"
+data = "Archived account statements"
+sensitivity = "confidential"
+protect_years = 10
+exposure = "internal"
+stored = true
+owner = "Accounts"
+
+[[asset]]
+path = "bank/payments.py"
+data = "Payment instructions"
+sensitivity = "restricted"
+protect_years = 7
+exposure = "partner"
+stored = true
+owner = "Payments"
+
+[[asset]]
+path = "bank/audit.py"
+data = "Audit trail for regulators"
+sensitivity = "confidential"
+protect_years = 10
+exposure = "internal"
+stored = true
+owner = "Compliance"
+
+[[asset]]
+path = "bank/sessions.py"
+data = "15-minute login tokens"
+sensitivity = "internal"
+protect_years = 0
+exposure = "external"
+stored = false
+owner = "Digital"

@@ -1,0 +1,91 @@
+{
+  "keyring": {
+    "audit-0e12b773": {
+      "purpose": "audit",
+      "alg": "RSA-PSS-2048",
+      "pem": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCqGUyTOXCVTcBi\ngvP0q+D7oZIT9J+KlOsZ1jr2ssW6gwXCBeSAJa15cVxvBeIqrBNMOcWz+G+8IYF9\nhe4+LtlLEg4R6eKljR3zlVSyurY1GFhAdbLGHxhmFFiZMukWP9hOGSX6Z2qHz1A3\nYKzLEJ/jrFmT8Wwj4MVl3PWwzO6Q9dcZutUJ8ifKrIY+XPfsl/n24O9rVLjwsvDo\nHBjcSRkny2wOZp92ySR7pf9B8j5+G++Et9rjr4Crjmmq5ORMxoj66LWgyHhisJh7\nAriJiNboIbiUA8NsgJDZREw3u/FF2Z1QN5NQy13e0g2Aj7uOJ6KlUTkoPVsicNAL\nwPuNzAFhAgMBAAECggEABCRXARrh/gc7YAS4/7pBmYQCdXMggUqJd+bfp0Eku6Mo\nEESmJv0P4o4hNGyC6JPJiaKqoNx73UuOMoAg3D2WHcfzDPJuYgZP4l4Gjq55bE0f\nLUTmb0DLpnTwcDzROGESLXrrGewTr+pbVVlgtMZHI+9G/EFZvx0Iln+fIZS4apIB\nPYR6bW2Ltl0+G4zIlDwrjiMLJcAaD+C+qvMYyuHx29u0XQ5Gi2NuBE0xKVIBkB+A\ngZM4W1Nv+kAtX95Y2c2sqB9EF+FW5CVCZ8Yka2lNDO/zn5yhPhPVmyIIm3A3VyWo\nk7DQWk9MKKnD3oUvNSiGN4CY5caG1vS9R7DAk4D/wQKBgQDjNCiZttL0AcVN3g3M\nyUjW801BTsG846tOhzGRIJe0OnfZxlwxmxnqdgGlKY+1q0qu4UrEZuDAxvwP9QUi\nKUMm9IMJp28sEfMip7CpkgfnAYxE/VmJL0+0uy34XPju9baFJIpBkGFteB8KfX8M\nzcej93lTyVgoxJK5Yy6xiW/PQQKBgQC/qFEvw8I+TS8ciX5gIKrahDry+n2hDYHI\nxvgJW7IT0Bhq0n+G+2+i+ki5j67Yq5XIR0VBWfwvHd7qDt6qWQxZnuaSeCi0FRS9\nI+/1KUSEKahdrSxCMk9vVc37ME6m9SVZdE7kYLI2OpY7WP/z5Cfjmr+dKdmAwMgm\nFGvi/5nKIQKBgQCn/MCoJo0C7Ow9DpmVeJ3qkCnmx5xnVM4sWblEXJzOHQzQb+Fq\nrAsVV/sPaxNedy/Y7aqiXI6A+p8UDU2mXGvSOadJVArWws7KKMJuHhLJslNMDyZM\nUDbWoi7zG4rS48n313SB1YazscUBtJhjlyKtESUb1hrgybbSa4ryqXOKAQKBgQCd\n8R+2tSRGI2VHpyc2ILWsDnxl8HfHWVIzG4UccSx3l24H2iCuJFcDgC6efQIiHIT6\n34D7MiTYz0z8pfRpfajn0kNBQTSJ8zV8CTmeV7vXDl1plWR7yOodXiC5eD3Y6P02\nktrQ6b7zYaSck+OaIdOdhdGSuwI7UKOgfgPKtckPAQKBgDXt2L56eX5xT+odflqZ\nO5QYUg6WcTLg/aRKkQQDFYBBI86g/NzYz4AwtfIwUE62ts2pLNQHWwIDq2mPtLJ2\n/MHwWlcUA6XgfPGlWftNInRmSpAvEPG7jXEXQ1YMTLju8ybVGteJpwxiXycRz/hy\n08nivOaJPa+Tu8x8Ul3oRBPY\n-----END PRIVATE KEY-----\n"
+    },
+    "card-vault-3117eb49": {
+      "purpose": "card-vault",
+      "alg": "RSA-OAEP-2048",
+      "pem": "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCmVkflT3Gt4UxM\n3ZkVabg4+ffl/M9+lPdyVY/LK2KzWWldpfo8LptwhcYkZWH38ipPx9Pg1lWgk6sB\n1YaUlFq02KPX3+U79TfGimcT9q+n95M9l+fdcBvM6wznRw3tnX1B8gAcdXJrPoEX\n4piu/kah47ZK+gLPt692Y5BsoMwvnabLPAhYUwx5b6fsfS9CBYlko7pgSTPFSjqF\nxPBsfLn0HnXCmBTfFZTur0RGIx68nznmECXQkvszRDL22scD2laY71r+/uOXB8vG\nRL0OB62jWdRDSZk//Fs1yROqBTqsIN+fV3SJ270I7SR8xWo2YaKrzsJJVtsTEps7\ns+Y4LYYZAgMBAAECggEAB0VF9PxjHQ04JTN596VEecwWVYGWjcND6iXaiFBMCwgd\nWoww2wzT+0gDpE9gqAJ4Lj7PMHiZ61ANFWJQlMHD0bwW9E6LcfKa5qUh0o3xuWMx\nVsvDJSsbcfpzuM/CqHhd82IZNmU9VDn6EVHUp/CCJJ0kGJSjRxJRu3hoZZElP67/\nqcBO53q6mWhUZYA1GHgMe0pomllfsJXuzU+ECuJ2f+cnt9Im6de3+tZZH3OEHLku\nfaIl79C3a8MzVrOVwpN6WpQ3FkqKuzqxB4LJ+z5cmIGOzMg4NhqvCmmub0+0+R2C\nl1KCPROc9m2n7uvZAH+XyKXAcpWjMVm/XRH7DKhU0QKBgQDlQObd1qCOF3Lquues\nTFZVJlWGlrI2aLLucWuQoJ9//zbw3N3dZtzAcwqok5RYweTNH245qFOoD5p7O+AI\nYK4gUmkzT/tmfwX/HcSRIDE/afqX6D5CTuOaTYS7ntitG+YtsMdZhWXy++7enUL+\nRIoL4t4tl8nx+EnW8XTiRmAxCQKBgQC5vkHCfhDm3JqN9OJS/Oj+qRXVQomdZb10\nkBe0DhV4ZAoap5AJju51ukrxtTQ02ZphFeNBAJa0HUvDPrkQakrWWOHw/bjsAZgf\nmBWxVp9AETXr3MS3/3ApsQH9/FlVW17s+Rw/j3ttTrj1q+Ag9UNZropFSMADqJdO\nT0lzCVPAkQKBgDdxzOQWBlqXHTnb3i/zfmW1kbWtOIikJbI5SBSAZFLmfHkgUaA8\nQmNg71D58ETPD/D0CwpyxVi9/VSUlIgyKaqzg7HfRCPz0JV0s5eNu5tknDClAHm0\n7qLg4JsnvauQNckTGgNymcd8WrcIPa2VEfXx9l38eeDFdcZAO06GSrlRAoGBAJzx\n9f6xJvbrUGzCjrowmW8U0C3ymvU0EnF7j4vEmr+vSBpdm4d4DmXLk6fIxOQjOh7u\nr6ctKCno1yuSxCzqo3GaiM9ok+hXMIMBrtK5rrYj1LwHPvF6FPwlZNmHcLR/ECaM\nFyJdyp0B96ceI7O1icMtiAgjAJwWyEKTHCznpK0BAoGBAMCHxygDrx7g8e0FhNF1\nx1u2oT9gm0qXmz4N4BqZuM3XX6A/ZwJLM3BYOHiv13ZzLFU8xOcNa3eVOpwp/xFC\nUntT+KnWabYU1kCEf/N1EzNW6rrnPN5g+uXdggAj+mED/Fo64G/4YTtzgfZ1/FdB\nLGzbftW/IPVNCbnmWImuTpwA\n-----END PRIVATE KEY-----\n"
+    },
+    "kyc-6f487a80": {
+      "purpose": "kyc",
+      "alg": "RSA-OAEP-3072+A256GCM",
+      "pem": "-----BEGIN PRIVATE KEY-----\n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\npzO1wnUqo+9J0SqJKOVN+LbZ\n-----END PRIVATE KEY-----\n"
+    },
+    "statements-28d35b7a": {
+      "purpose": "statements",
+      "alg": "ECDH-P256+A256GCM",
+      "pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg75wPAEUEMmnPte1z\nKFpOzMyBGFu0MtrH9ef8zVHcq+2hRANCAAQsdv5dN5J+PsdEH/vTrkhq2K+qRvP8\nYWzQzJSKv6+1D1MrqWNoPxdIGhAcpvPky3TEHTT2DzO0MHWE+x7eJTz/\n-----END PRIVATE KEY-----\n"
+    },
+    "payments-d90ac2f8": {
+      "purpose": "payments",
+      "alg": "ECDSA-P256-SHA256",
+      "pem": "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgfr6jrfpyzQ8lKoRd\n7t0xy5iteMwNP32JX08FlgCB+T+hRANCAATRwdI5RJM2YEo+t7IdXUjPy0HbCVqz\nEOTEfYFicfmeLKx4wG1CGLofjb+7haoC6lkCQVKOsiJdqypQcSEbqAvo\n-----END PRIVATE KEY-----\n"
+    }
+  },
+  "records": {
+    "card": {
+      "alg": "RSA-OAEP-2048",
+      "kid": "card-vault-3117eb49",
+      "last4": "7899",
+      "ciphertext": "g0_ApnSGl9-FxB6BsJk4EYhfiB6q4_oC_ObzYATIJTFGUO3ZMq-C0Dvq44w9jvRpT6lfxPXM_NPW-QrgL7eZIYRJqFsnkaWNgUV471EbY0_1Ju0QZAd9OnfRlIrUGDXRBCXRTpU873bb_hblTxvyLlc86lxgiAUqFiutnTs6TSqcRsJWHlnxufQFyHnUgYhttOXIHDFr1WiVI-1J5oi0FAg4hFzHvWu1qfkbmNLHFYHD8ULujBN5kItB24OJ6qIiYqHwzpr0e3yJi_qU206zdThfsTZWQex6ILscMnL69BPoHK22DaXxaBc1mwmOjNbI1o9CoOXHbxXZzTuFY3Sj2A=="
+    },
+    "kyc": {
+      "alg": "RSA-OAEP-3072+A256GCM",
+      "kid": "kyc-6f487a80",
+      "customer_id": "amara",
+      "wrapped_key": "1TRND3VOYWiPyFYsRVr6O8cnfHWzrAHBhW8VuZm93f3S6dwPHXgLJZSXyvAakBmg30-chTUe0bXHz1BCGv4AlA3iogeJzYEZzStcfTENk5dG7YRwEDZpMHfqP6dquRgtxbD67AjPujQFLKyW1of3KxXuBe1goxPBcyWrmWEJ5k3o_s7VieE_nZEd_KM-PLBmgeStE8G0kUJbB0Pc-lMmo63pHFfDVIajfigOrqBXTGmqiLdmeNARp9jvXQcqnFYs9Qoyox_KsgIfwQtpis5ilKTNTviKZkwqWDKvlNRWL5Z-U_BXGlq10gUk2kNTrExDyXGcMCe__rmToIOXpSK2NUFtUR6W2DpRJTXC14DFiPvvyI8PJyvoYpbnH3ZLdZi3pwy05juqS86dgQmOXsgFDoO9SCvym1WqLmsEtAm_4rRXsrztbK6sLGRkS3ktDrft9tp4-D2ljY-gwwZLcvkYSYeOpk2s9LaHM-NXf8gs_gkX7DDQDQaX0MAsz1vACee4",
+      "nonce": "3ZEn1xRfjywYPXB7",
+      "ciphertext": "IURluCu7p-_rZ_yjS0ghG6foJTC6IrLVWz_-Vu4="
+    },
+    "statement": {
+      "alg": "ECDH-P256+A256GCM",
+      "kid": "statements-28d35b7a",
+      "account_id": "NG-1001",
+      "ephemeral": "BJWBr5Q_TrJVwl7Q0JmKljIz8rh4IjZ3_ageSErgoNouLKg1PjQHY7pLMxXijwQfVCwH11Z20U5FQ-azdKdOXuA=",
+      "nonce": "0WlM8x2iOx1XET9T",
+      "ciphertext": "gGP4BDvYc_5sqnXjhXJfYGy8UxK0qKmr6psTqUhJ1Lc_4g-0rO4="
+    },
+    "payment": {
+      "alg": "ECDSA-P256-SHA256",
+      "kid": "payments-d90ac2f8",
+      "instruction": {
+        "id": 1,
+        "from": "NG-1001",
+        "to": "NG-1002",
+        "amount": 500
+      },
+      "signature": "MEUCIQDz-x5gyYtzwDWRBNb-xnwuc-1eNi5X1ZcHa7IT8P3lbgIgfL83gI8jPLGqKQQ7mYG8I-OcLR2rFf5TCIUZOXuElng="
+    },
+    "audit": [
+      {
+        "alg": "RSA-PSS-2048",
+        "kid": "audit-0e12b773",
+        "body": {
+          "event": "login",
+          "detail": {
+            "customer": "amara"
+          },
+          "previous": ""
+        },
+        "signature": "f1Cr9ExO82-YkTd6vPMP-zHiJAqpw9OuHQEB36d7n3RBbclVkNY2iPNSWDvLD4felGwIQuqtltGHZPBDOk6KkvZ5Ej7zMj_t30FgyhVSqYGVOM3gRYL4w51-4_hG2s-liDqpWuMW9M50Zg0dvO3G3x_s-eLZc4-3K_tzlEvNGss1A2vTRSnh4ivldEneem8X8b59KkwflI4_WqyxAPx0ELSlbxDXf4v5R2lInuelh4HGsuBECjofrzrzOdjs4hkGTVaV3b2fKVmLTQb9G7MORlHljP9ioxFIVeMMyAqOUJ4y_27-reeWlW7Nv9cINHClfQr06rcBTznziQdJ4prwOA=="
+      },
+      {
+        "alg": "RSA-PSS-2048",
+        "kid": "audit-0e12b773",
+        "body": {
+          "event": "transfer",
+          "detail": {
+            "id": 1,
+            "amount": 500
+          },
+          "previous": "7c536aa50d6a715ebc10346f9e9ebce5aec36366df0e56e6f315461cd47016fc"
+        },
+        "signature": "HthRtZMbloFb3rYwL0t7DyvcZ-yUJAS_jizC1peKv33aIy2bKLx_mpR8TJ3ZDToi3ClnTkILyl9Jv8lnzyHecsGrAs3ZOvjKT9OABzVzjR9ZFuQv4K68Sa9I7N94BnnIUtjoI_3gBBSK7tDIOlxnawdFH9i4KjY6g3ighqXLHIMJirT-RSLF2FS3AZcNQasB5bVEcZz4Wd1WpSdxgt096Zj5qa2YJGn34Kmj14Uhz8IbQB5m4XYU8LnsHZ1mP7eue9qcJ1ScomiFLeczgCzpP1XTidtVRQHvGcvOc5kPWdPBrYqi-6lytbwdXyHy56AriX5q3I2_tUj-riPrjVjKHw=="
+      }
+    ]
+  }
+}

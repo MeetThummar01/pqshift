@@ -1,0 +1,8 @@
+{
+  "name": "pqshift-scanner",
+  "private": true,
+  "license": "MIT",
+  "description": "Pins the open-source pqc-tools scanner (qScan) that pqshift runs.",
+  "engines": { "node": ">=20" },
+  "dependencies": { "@quantakrypto/qscan": "0.12.0" }
+}
