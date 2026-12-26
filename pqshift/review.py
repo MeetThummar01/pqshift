@@ -58,6 +58,12 @@ class Reviews:
         self.project = project
         self.drafts_dir = project.state_dir / "drafts"
         self.log_path = project.state_dir / "log.jsonl"
+        self._draft_cache: dict[str, tuple[int, int, dict]] = {}
+        self._drafts_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._latest_cache: dict[str, dict] = {}
+        self._log_sig: tuple[int, int] | None = None
+        self._log_lines_cache: list[str] = []
+        self._history_cache: tuple[list[dict], bool] = ([], True)
 
     # Drafts
 
@@ -102,13 +108,52 @@ class Reviews:
         """Return the newest draft for a source file."""
         return self.latest_by_path().get(path)
 
+    def _scan_drafts(self) -> list[tuple[str, int, int, Path]]:
+        if not self.drafts_dir.is_dir():
+            return []
+        entries: list[tuple[str, int, int, Path]] = []
+        with os.scandir(self.drafts_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".json") and entry.is_file():
+                    st = entry.stat()
+                    entries.append((entry.name, st.st_mtime_ns, st.st_size, Path(entry.path)))
+        entries.sort(key=lambda item: item[0])
+        return entries
+
+    def _log_stat(self) -> tuple[int, int] | None:
+        try:
+            st = self.log_path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def cache_stamp(self) -> tuple[tuple[tuple[str, int, int], ...], tuple[int, int] | None]:
+        """Lightweight filesystem signature of drafts and log for poll caching."""
+        with _lock:
+            drafts_sig = tuple((name, mtime_ns, size) for name, mtime_ns, size, _ in self._scan_drafts())
+            return drafts_sig, self._log_stat()
+
     def latest_by_path(self) -> dict[str, dict]:
-        """Return the newest draft for every source file in a single pass."""
-        newest: dict[str, dict] = {}
-        for file in sorted(self.drafts_dir.glob("*.json")):
-            record = json.loads(file.read_text(encoding="utf-8"))
-            newest[record["path"]] = record
-        return newest
+        """Return the newest draft for every source file, caching unchanged files by mtime and size."""
+        with _lock:
+            entries = self._scan_drafts()
+            sig = tuple((name, mtime_ns, size) for name, mtime_ns, size, _ in entries)
+            if sig == self._drafts_sig:
+                return dict(self._latest_cache)
+            newest: dict[str, dict] = {}
+            new_cache: dict[str, tuple[int, int, dict]] = {}
+            for name, mtime_ns, size, path in entries:
+                cached = self._draft_cache.get(name)
+                if cached and cached[0] == mtime_ns and cached[1] == size:
+                    record = cached[2]
+                else:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                new_cache[name] = (mtime_ns, size, record)
+                newest[record["path"]] = record
+            self._draft_cache = new_cache
+            self._drafts_sig = sig
+            self._latest_cache = newest
+            return dict(newest)
 
     def approved(self) -> list[dict]:
         """Return the newest draft of each file, where that draft was approved."""
@@ -120,6 +165,8 @@ class Reviews:
         if not ignore.exists():
             ignore.write_text("*\n")  # drafts stay out of the project's own repository
         _replace(self.drafts_dir / f"{record['id']}.json", json.dumps(record, indent=2))
+        self._draft_cache.pop(f"{record['id']}.json", None)
+        self._drafts_sig = None
 
     # Decisions
 
@@ -201,14 +248,20 @@ class Reviews:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8", newline="\n") as file:
             file.write(json.dumps(entry, sort_keys=True) + "\n")
+        self._log_sig = None
 
-    def _log_lines(self) -> list[str]:
-        return self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.exists() else []
-
-    def history(self) -> tuple[list[dict], bool]:
-        """Return log entries, oldest first, and whether the chain is unbroken."""
+    def _refresh_log_cache(self) -> None:
+        sig = self._log_stat()
+        if sig is None:
+            self._log_sig = None
+            self._log_lines_cache = []
+            self._history_cache = ([], True)
+            return
+        if sig == self._log_sig:
+            return
+        lines = self.log_path.read_text(encoding="utf-8").splitlines()
         previous, entries, intact = "", [], True
-        for line in self._log_lines():
+        for line in lines:
             try:
                 entry = json.loads(line)
                 if not isinstance(entry, dict) or "previous" not in entry:
@@ -220,7 +273,21 @@ class Reviews:
             intact = intact and entry["previous"] == previous
             previous = digest(line)
             entries.append(entry)
-        return entries, intact
+        self._log_sig = sig
+        self._log_lines_cache = lines
+        self._history_cache = (entries, intact)
+
+    def _log_lines(self) -> list[str]:
+        with _lock:
+            self._refresh_log_cache()
+            return list(self._log_lines_cache)
+
+    def history(self) -> tuple[list[dict], bool]:
+        """Return log entries, oldest first, and whether the chain is unbroken."""
+        with _lock:
+            self._refresh_log_cache()
+            entries, intact = self._history_cache
+            return list(entries), intact
 
 
 def _named(reviewer: str) -> str:
