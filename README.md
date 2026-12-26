@@ -22,7 +22,7 @@ uv run pqshift login
 
 To use Claude, install [Claude Code](https://claude.com/claude-code) and run `uv run pqshift login --claude`, or set `ANTHROPIC_API_KEY`.
 
-The **AI for drafting** panel on the review page shows both, lets you sign in to either, and lets you choose which one goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
+Click the AI's name at the top right of the review page to sign in to either one and to choose which goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
 
 On the command line, `--ai antigravity` or `--ai claude` uses only that one, `--ai api` or `--ai claude-code` picks how to reach Claude, and `--ai off` only scans. Override the model with `--model` or `PQSHIFT_MODEL`. Every draft and decision records which AI and model wrote the code.
 
@@ -63,6 +63,8 @@ Point pqshift at a local folder or a GitHub URL to open the review page at `http
 uv run pqshift sample_bank
 uv run pqshift https://github.com/owner/project
 ```
+
+The list on the left shows what needs you, what AI is working on, and what is left to fix. While AI drafts, the page shows each step as it happens: the files it reads, its thinking, the code it writes, and each check. The steps and the thinking stay with the draft, so a reviewer can see how it was made.
 
 The same workflow runs in a terminal:
 

@@ -3,46 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="token" content="{{ token }}">
   <title>pqshift</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script type="module" src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
-<body>
+<body data-token="{{ token }}" data-sample="{{ sample }}" data-workspace="{{ workspace }}" data-in-docker="{{ '1' if in_docker else '' }}">
   <header class="top">
-    <h1>pqshift <span id="project"></span></h1>
-    <form id="open">
-      <label for="target" class="hidden">Folder or GitHub link</label>
-      <input id="target" name="target" placeholder="Folder or GitHub link" autocomplete="off" spellcheck="false" required>
-      <button class="act" type="submit">Scan</button>
-    </form>
+    <b>pqshift</b>
+    <button id="project-button" type="button" popovertarget="project-pop" hidden><span id="project-name"></span><span class="chevron"></span></button>
+    <span class="space"></span>
+    <button id="ai-button" type="button" popovertarget="ai-pop"></button>
+    <button id="menu-button" type="button" popovertarget="menu-pop" aria-label="More" hidden><span class="dots"></span></button>
   </header>
+  <div id="project-pop" class="pop left" popover></div>
+  <div id="ai-pop" class="pop" popover></div>
+  <div id="menu-pop" class="pop menu" popover></div>
   <p id="notice" class="notice" role="alert" hidden></p>
-  <details id="ai" class="ai" hidden>
-    <summary id="ai-title">AI for drafting</summary>
-    <div id="ai-body"></div>
-  </details>
-  <section id="start" class="start" hidden>
-    <h2>Is this project ready for quantum computers?</h2>
-    <p>Paste a GitHub link or a folder path. pqshift finds the encryption a quantum computer could break, ranks what to fix first, and drafts the changes with AI. Nothing changes until you approve it.</p>
-    {% if in_docker %}<p class="soft">Running in Docker. Open /workspace for your mounted folder, or paste any GitHub link.</p>{% endif %}
-    <p>{% if workspace %}<button type="button" class="act" data-target="{{ workspace }}">Open /workspace</button> {% endif %}<button type="button" class="act quiet" data-target="https://github.com/JiRaska/open-bank-oss">Try open-bank-oss</button>
-    {% if sample %}<button type="button" class="act quiet" data-target="{{ sample }}">Try the sample bank</button>{% endif %}</p>
-  </section>
-  <p id="working" class="working" role="status" hidden></p>
-  <div id="result" hidden>
-    <div class="headline"><p id="headline" aria-live="polite"></p><a href="/plan.md" download>Download the plan</a></div>
-    <p id="note" class="headline soft" hidden></p>
-    <section id="milestones" class="milestones" hidden></section>
-    <main>
-      <nav id="queue" aria-label="Files to fix, most urgent first"></nav>
-      <section id="detail" aria-live="off"></section>
-    </main>
-    <div id="aside"></div>
-    <details class="log">
-      <summary id="log-title">Decision log</summary>
-      <div class="scroll"><table id="log"></table></div>
-    </details>
-  </div>
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <div id="app"></div>
+  <noscript>pqshift needs JavaScript.</noscript>
 </body>
 </html>

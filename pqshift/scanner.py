@@ -348,6 +348,7 @@ def survey(project: Project, progress: Callable[[str], None] = lambda message: N
     started = time.monotonic()
     progress("Looking for RSA, ECC and other classical crypto")
     files = list(_walk(project.root, project.source))
+    progress(f"Reading {len(files)} files")
     with ThreadPoolExecutor(9) as pool:
         first_pass = pool.submit(run_qscan, project.root, project.source, progress)
         reads = list(pool.map(lambda f: _read(project.root, *f), files))

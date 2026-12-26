@@ -202,8 +202,8 @@ def test_api_state_includes_milestones_shape_and_ui_avoids_innerhtml(project):
         for key in ("label", "scope", "deadline", "total", "upgraded", "remaining", "days_left", "status"):
             assert key in entry
 
-    js = (ROOT / "pqshift" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    html = (ROOT / "pqshift" / "web" / "templates" / "index.html").read_text(encoding="utf-8")
-    assert "innerHTML" not in js
-    assert "milestones" in js
-    assert 'id="milestones"' in html
+    js = {file.name: file.read_text(encoding="utf-8") for file in (ROOT / "pqshift" / "web" / "static").glob("*.js")}
+    assert {"app.js", "dom.js", "steps.js", "ai.js"} <= set(js)
+    for text in js.values():  # code and AI text must never be parsed as HTML
+        assert not any(way in text for way in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"))
+    assert 'id: "milestones"' in js["app.js"] and "ms.notice" in js["app.js"]

@@ -1,38 +1,22 @@
-const token = document.querySelector('meta[name="token"]').content;
+import { aiButton, aiPanel, signingIn } from "./ai.js";
+import { draw, h, icons, rich } from "./dom.js";
+import { clock, nowBar, stepName, timeline, total } from "./steps.js";
+
+const page = document.body.dataset;
 const byId = (id) => document.getElementById(id);
-let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, aside: [], opening: {}, milestones: null };
-let selected = decodeURIComponent(location.hash.slice(1)) || null;
-let polling = null;
-let pollSeq = 0;
-let aiKey = "";
-let aiNeeded = false;
-let lastOpeningError = "";
-let pendingDetailRender = false;
+const BLANK = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, approving: {}, aside: [], opening: {}, milestones: null };
 
-// Builds elements with text nodes only. Code and AI text must never be parsed as HTML.
-function h(tag, props = {}, ...children) {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
-  return node;
-}
+let state = null; // what the server last said
+const ui = { selected: decodeURIComponent(location.hash.slice(1)) || null, view: "file", list: false, notice: "", target: "", name: "", tests: {}, rejecting: "", sending: "", copied: "" };
+let timer = null;
+let misses = 0;
 
-const loginHosts = { antigravity: ["accounts.google.com"], claude: ["claude.ai", "claude.com"] };
-
-function safeLoginUrl(provider, raw) {
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== "https:" || !loginHosts[provider]?.includes(parsed.hostname)) return "";
-    if (parsed.username || parsed.password || parsed.port) return "";
-    return parsed.href;
-  } catch {
-    return "";
-  }
-}
+// Talking to the server
 
 async function call(path, body) {
   const options = body && {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Pqshift-Token": token },
+    headers: { "Content-Type": "application/json", "X-Pqshift-Token": page.token },
     body: JSON.stringify(body),
   };
   let response, data;
@@ -40,491 +24,453 @@ async function call(path, body) {
     response = await fetch(path, options);
     data = await response.json();
   } catch {
-    throw new Error("Can't reach pqshift. Check that it is still running in your terminal.");
+    throw new Error("Can't reach pqshift. Check that it is still running.");
   }
   if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
   return data;
 }
 
-function notify(message = "") {
-  byId("notice").textContent = message;
-  byId("notice").hidden = !message;
-}
+const isBusy = (now) => now.opening.running || signingIn(now) || now.ai_triage?.running
+  || Object.values(now.jobs).some((job) => job.running) || Object.keys(now.approving || {}).length > 0;
 
 async function refresh() {
   try {
-    state = await call("/api/state");
+    state = { ...BLANK, ...(await call("/api/state")) };
+    ui.notice = ui.notice.startsWith("Can't reach") ? "" : ui.notice;
   } catch (error) {
-    notify(error.message);
-    return;
-  }
-  if (!state.items.some((i) => i.path === selected)) selected = state.items[0]?.path ?? null;
-  if (state.opening.error && state.opening.error !== lastOpeningError) {
-    lastOpeningError = state.opening.error;
-    notify(state.opening.error);
+    ui.notice = error.message;
   }
   render();
-  watchJobs();
+  follow();
 }
 
-const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "done" };
-const milestoneTone = { Done: "done", "On track": "done", "At risk": "next", Overdue: "now" };
-
-function loginStateKey() {
-  const { ai_setup: setup = {}, ai_login: login = {} } = state;
-  return JSON.stringify([
-    state.ai?.providers, state.ai?.standing_in_for, setup.running, setup.phase, setup.error,
-    login.running, login.provider, login.phase, login.login_id, login.auth_url, login.code_submitted, login.error,
-  ]);
-}
-
-const loginMessage = () =>
-  (state.ai_login?.running ? state.ai_login.message : state.ai_setup?.running ? state.ai_setup.message : "") || "Working...";
-
-// The link and the box to paste the code into, or a progress line.
-function loginProgress() {
-  const login = state.ai_login || {};
-  const cancel = h("button", { type: "button", className: "act quiet" }, "Cancel");
-  cancel.onclick = cancelLogin;
-  if (!login.running || login.phase !== "awaiting_code") {
-    return [h("div", { className: "ai-step" }, h("span", { className: "login-status", role: "status" }, loginMessage()), cancel)];
-  }
-  const out = [h("p", { className: "login-status" }, login.message)];
-  const url = safeLoginUrl(login.provider, login.auth_url);
-  if (url) {
-    const copy = h("button", { type: "button", className: "act quiet" }, "Copy link");
-    copy.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(url);
-        copy.textContent = "Copied";
-      } catch {
-        copy.textContent = "Right-click the link to copy it";
-      }
-    };
-    out.push(h("div", { className: "ai-step" },
-      h("a", { href: url, target: "_blank", rel: "noopener noreferrer", className: "act" }, `Open ${login.provider === "claude" ? "Claude" : "Google"} sign-in`), copy));
-  }
-  const code = h("input", { type: "text", autocomplete: "off", spellcheck: false, required: true });
-  code.dataset.role = "login-code";
-  const submit = h("button", { type: "submit", className: "act" }, "Submit code");
-  const form = h("form", {}, h("label", { className: "wide" }, login.provider === "claude" ? "Code" : "Code, or the address you ended up on", code), submit, cancel);
-  form.onsubmit = (event) => {
-    event.preventDefault();
-    submitCode(code.value, login.login_id, submit);
-  };
-  return [...out, form];
-}
-
-function providerRow(p, busy) {
-  const pick = h("input", { type: "radio", name: "ai", checked: p.chosen, disabled: busy });
-  pick.onchange = () => chooseAi(p.id);
-  const buttons = [];
-  const add = (label, noBrowser, quiet) => {
-    const button = h("button", { type: "button", className: quiet ? "act quiet" : "act", disabled: busy }, label);
-    button.onclick = () => startLogin(p.id, noBrowser);
-    buttons.push(button);
-  };
-  if (p.id === "antigravity" && !p.installed) add("Set up and Sign in with Google", null);
-  else if (p.installed && p.label !== "Claude API") {
-    if (p.logged_in) add("Sign in again", null, true);
-    else {
-      add(p.id === "claude" ? "Sign in with Claude" : "Sign in with Google", null);
-      if (p.id === "antigravity" && !state.ai.headless) add("Use sign-in link", true, true);
+// While something runs, ask how far it is. When something ends, load everything again.
+function follow() {
+  if (timer || !state || !(isBusy(state) || ui.sending === "approve")) return;
+  timer = setTimeout(async () => {
+    let now;
+    try {
+      now = await call("/api/jobs");
+      if (misses) ui.notice = "";
+      misses = 0;
+    } catch (error) {
+      misses += 1;
+      if (misses === 3) ui.notice = error.message;
+      timer = null;
+      render();
+      follow();
+      return;
     }
-  }
-  const signedIn = p.label === "Claude API" ? "Using your API key" : p.account ? `Signed in as ${p.account}` : "Signed in";
-  return h("div", { className: "ai-row" },
-    h("label", { className: "check" }, pick, h("strong", {}, p.name)),
-    h("span", { className: p.logged_in ? "done" : "soft" }, p.logged_in ? signedIn : p.installed ? "Not signed in" : p.id === "claude" ? p.message : "Not set up yet"),
-    h("span", { className: "ai-buttons" }, buttons));
-}
-
-function renderAi() {
-  const box = byId("ai");
-  const all = state.ai?.providers || [];
-  box.hidden = !all.length;
-  const key = loginStateKey();
-  if (!all.length || key === aiKey) return;
-  aiKey = key;
-  const busy = Boolean(state.ai_login?.running || state.ai_setup?.running);
-  const error = state.ai_login?.error || state.ai_setup?.error;
-  const inUse = all.find((p) => p.in_use);
-  const instead = state.ai.standing_in_for;
-  byId("ai-title").textContent = !inUse ? "AI for drafting: not signed in"
-    : `AI for drafting: ${inUse.name}` + (instead ? `, because ${instead} isn't signed in` : "");
-  byId("ai-body").replaceChildren(
-    h("div", { role: "radiogroup", ariaLabel: "AI to use first" }, all.map((p) => providerRow(p, busy))),
-    ...(busy ? loginProgress() : []),
-    ...(error ? [h("p", { className: "now", role: "alert" }, error)] : []));
-  // Open it when it needs someone. Closing it is up to them.
-  const needed = busy || !inUse || Boolean(error);
-  if (needed && !aiNeeded) box.open = true;
-  aiNeeded = needed;
-}
-
-function redrawAi() {
-  aiKey = "";
-  render();
-  watchJobs();
-}
-
-async function chooseAi(provider) {
-  notify();
-  try {
-    await call("/api/ai/choose", { provider });
-  } catch (error) {
-    notify(error.message);
-  }
-  aiKey = "";
-  await refresh();
-}
-
-async function startLogin(provider, noBrowser = null) {
-  notify();
-  try {
-    state.ai_login = await call("/api/ai/login", { provider, no_browser: noBrowser, auto_install: true });
-  } catch (error) {
-    notify(error.message);
-  }
-  redrawAi();
-}
-
-async function submitCode(code, loginId, button) {
-  notify();
-  button.disabled = true;
-  try {
-    state.ai_login = await call("/api/ai/login/code", { code, login_id: loginId || "" });
-  } catch (error) {
-    notify(error.message);
-    button.disabled = false;
-    return;
-  }
-  redrawAi();
-}
-
-async function cancelLogin() {
-  notify();
-  if (polling) {
-    clearInterval(polling);
-    polling = null;
-  }
-  pollSeq += 1;
-  try {
-    state.ai_login = await call("/api/ai/login/cancel", { login_id: state.ai_login?.login_id || "" });
-    state.ai_setup = { ...state.ai_setup, running: false, error: "" };
-  } catch (error) {
-    notify(error.message);
-  }
-  aiKey = "";
-  await refresh();
-}
-
-function render() {
-  pendingDetailRender = false;
-  const busy = state.opening.running;
-  byId("start").hidden = busy || Boolean(state.project);
-  renderAi();
-  byId("working").hidden = !busy;
-  byId("working").textContent = busy ? `${state.opening.message}` : "";
-  byId("result").hidden = busy || !state.project;
-  byId("project").textContent = busy ? "" : state.project ?? "";
-  document.title = state.project && !busy ? `${state.project} | pqshift` : "pqshift";
-  if (busy || !state.project) return;
-  const done = state.items.filter((i) => i.upgraded).length;
-  byId("headline").textContent = state.headline + (done ? ` ${done} upgraded.` : "");
-  byId("note").textContent = state.note;
-  byId("note").hidden = !state.note;
-  renderMilestones();
-  byId("queue").hidden = !state.items.length;
-  byId("queue").replaceChildren(...state.items.map(queueRow));
-  const item = state.items.find((i) => i.path === selected);
-  byId("detail").replaceChildren(...(item ? detail(item) : [h("p", {}, "There is nothing to fix here. The lists below show what else the scan saw.")]));
-  byId("aside").replaceChildren(...state.aside.filter((g) => g.rows.length).map((g) =>
-    h("details", { className: "log" }, h("summary", {}, g.title), h("table", {}, g.rows.map((row) =>
-      h("tr", {}, h("td", { className: "wrap" }, row.text), h("td", { className: "wrap" }, h("code", {}, row.files.slice(0, 4).join(", ")),
-        row.count > 4 && ` and ${row.count - 4} more`)))))));
-  renderLog();
-}
-
-function status(item) {
-  if (state.jobs[item.path]?.running) return "AI is drafting";
-  if (item.upgraded) return "";
-  if (item.draft?.status === "ready") return "draft ready to review";
-  if (item.draft?.status === "failed") return "draft failed its checks";
-  return "";
-}
-
-function queueRow(item) {
-  const row = h("button", { type: "button" },
-    h("span", { className: `score ${tone[item.band]}` }, item.upgraded ? "✓" : String(item.score)),
-    h("span", { className: "what" }, item.data),
-    h("span", { className: "where" }, item.path),
-    h("span", { className: "where" }, h("span", { className: tone[item.band] }, item.band), status(item) && `, ${status(item)}`));
-  row.setAttribute("aria-current", item.path === selected);
-  row.onclick = () => {
-    selected = item.path;
-    history.replaceState(null, "", `#${encodeURIComponent(selected)}`);
-    state.opening.error = "";
-    notify();
+    timer = null;
+    const ended = (state.opening.running && !now.opening.running)
+      || (signingIn(state) && !signingIn(now))
+      || (state.ai_triage?.running && !now.ai_triage?.running)
+      || Object.keys(state.jobs).some((path) => state.jobs[path].running && !now.jobs[path]?.running)
+      || Object.keys(state.approving).some((path) => !now.approving[path]);
+    const failed = state.opening.running && now.opening.error;
+    Object.assign(state, now);
+    if (failed && state.project) ui.notice = now.opening.error;
+    if (ended) return refresh();
     render();
-  };
-  return row;
+    follow();
+  }, 800);
 }
 
-function detail(item) {
-  const parts = [h("h2", {}, item.path), h("p", { className: "soft" }, item.owner === "Unassigned" ? `${item.data}.` : `${item.data}. Owner: ${item.owner}.`)];
-  if (item.upgraded) {
-    parts.push(h("p", { style: "margin-top:12px" }, item.findings.length
-      ? `New data uses the approved algorithms. Records saved earlier still depend on ${item.algorithms.join(" and ")} until you re-encrypt or re-sign them.`
-      : "New data uses the approved algorithms, and no RSA or ECC is left in this file."));
-  } else {
-    parts.push(h("h3", {}, "What to do"), h("p", {}, item.step), h("h3", {}, `Why it scores ${item.score} out of 100`), h("table", {}, item.parts.map((p) =>
-      h("tr", {}, h("td", { className: "name" }, p.label), h("td", { className: "points" }, `${p.points} of ${p.out_of}`), h("td", {}, p.reason)))));
+/** Do something the person asked for, and say so if it fails. */
+async function attempt(kind, work) {
+  ui.notice = "";
+  ui.sending = kind;
+  render();
+  follow();
+  let worked = true;
+  try {
+    await work();
+  } catch (error) {
+    ui.notice = error.message;
+    worked = false;
+  }
+  ui.sending = "";
+  await refresh();
+  return worked;
+}
+
+const act = {
+  get sending() { return ui.sending; },
+  chooseAi: (provider) => attempt("ai", () => call("/api/ai/choose", { provider })),
+  startLogin: (provider, noBrowser) => attempt("login", () => call("/api/ai/login", { provider, no_browser: noBrowser, auto_install: true })),
+  submitCode: (code, loginId) => attempt("code", () => call("/api/ai/login/code", { code, login_id: loginId || "" })),
+  cancelLogin: () => attempt("cancel", () => call("/api/ai/login/cancel", { login_id: state.ai_login?.login_id || "" })),
+  get copied() { return ui.copied; },
+  async copy(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      Object.assign(ui, { copied: text, notice: "" });
+    } catch {
+      ui.notice = "Your browser didn't allow copying. Right-click the sign-in button and copy its link instead.";
+    }
+    render();
+  },
+};
+
+function openProject(target) {
+  closePopovers();
+  Object.assign(ui, { selected: null, view: "file", target, rejecting: "" });
+  history.replaceState(null, "", location.pathname);
+  attempt("open", () => call("/api/open", { target }));
+}
+
+// Small helpers
+
+const when = (time) => new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+const day = (iso) => new Date(`${iso}T12:00`).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const closePopovers = () => document.querySelectorAll("[popover]:popover-open").forEach((box) => box.hidePopover());
+const fold = (key, title, ...kids) => h("details", { key }, h("summary", {}, title), ...kids);
+const lines = (list) => h("ul", { class: "plain-list" }, list.map((line) => h("li", {}, rich(line))));
+
+function shortName(target) {
+  const parts = String(target || "").replace(/\.git$/, "").split(/[\\/]+/).filter(Boolean);
+  return /github\.com/.test(target) ? parts.slice(-2).join("/") : parts.at(-1) || "the project";
+}
+
+const liveDraft = (item) => {
+  const draft = item.draft;
+  return draft && draft.status !== "rejected" && !(draft.status === "approved" && !item.upgraded) ? draft : null;
+};
+
+/** Where a file is: working, you (someone has to act), done, or todo. */
+function place(item) {
+  if (state.jobs[item.path]?.running || state.approving[item.path]) return "working";
+  if (item.upgraded) return "done";
+  if (state.jobs[item.path]?.error || liveDraft(item)) return "you";
+  return "todo";
+}
+
+// Top bar
+
+function drawTop() {
+  const name = state.opening.running ? shortName(state.opening.target) : state.project;
+  byId("project-button").hidden = !state.project || state.opening.running;
+  draw(byId("project-name"), h("span", {}, name || ""));
+  draw(byId("ai-button"), h("span", { class: "with-icon" }, aiButton(state)));
+  byId("menu-button").hidden = !state.project || state.opening.running;
+  draw(byId("project-pop"), [h("h2", {}, "Open another project"), openForm("pop"), h("p", { class: "soft" }, "Drafts and decisions of this one are kept.")]);
+  draw(byId("ai-pop"), aiPanel(state, act, "pop"));
+  const others = state.aside.reduce((sum, group) => sum + group.rows.length, 0);
+  draw(byId("menu-pop"), [
+    h("a", { href: "/plan.md", download: "" }, "Download the plan"),
+    h("button", { type: "button", onclick: () => show("log") }, state.log_intact === false ? "Decision log: someone has edited it" : `Decision log (${state.log.length})`),
+    others > 0 && h("button", { type: "button", onclick: () => show("other") }, `Other things the scan saw (${others})`),
+  ]);
+  byId("menu-button").classList.toggle("warn", state.log_intact === false);
+}
+
+function show(view) {
+  closePopovers();
+  ui.view = view;
+  render();
+  scrollTo(0, 0);
+}
+
+function openForm(where) {
+  const quick = [
+    page.workspace && ["Open /workspace", page.workspace],
+    page.sample && ["Try the sample bank", page.sample],
+    ["Try open-bank-oss", "https://github.com/JiRaska/open-bank-oss"],
+  ].filter(Boolean);
+  return h("form", { key: `open-${where}`, class: "open-form", onsubmit: (event) => {
+    event.preventDefault();
+    openProject(event.target.elements.target.value.trim());
+  } },
+  h("label", { for: `target-${where}` }, "Folder or GitHub link"),
+  h("div", { class: "field" },
+    h("input", { id: `target-${where}`, name: "target", autocomplete: "off", spellcheck: "false", required: true, placeholder: page.inDocker ? "https://github.com/owner/project" : "C:\\code\\bank or https://github.com/owner/project" }),
+    h("button", { type: "submit", class: "pri" }, "Scan it")),
+  h("div", { class: "buttons" }, quick.map(([label, target]) => h("button", { type: "button", class: "sec", onclick: () => openProject(target) }, label))));
+}
+
+// Start and opening
+
+function startScreen() {
+  const failed = state.opening.error;
+  return h("main", { key: "start", class: "alone" },
+    h("h1", {}, "Find the encryption a quantum computer could break"),
+    h("p", { class: "lead" }, "pqshift scans a project, ranks what to fix first, and has AI draft each fix. Your code only changes when you approve."),
+    failed && h("div", { class: "box bad", role: "alert" }, h("strong", {}, `Could not open ${shortName(state.opening.target)}`), h("p", { class: "output" }, failed)),
+    openForm("start"),
+    page.inDocker && h("p", { class: "soft" }, "pqshift runs in Docker, so it can open your mounted folder (/workspace) or any GitHub link."),
+    h("section", { class: "ai-inline" }, aiPanel(state, act, "start")));
+}
+
+function openingScreen() {
+  const steps = state.opening.steps || [];
+  return h("main", { key: "opening", class: "alone" },
+    h("h1", {}, `Opening ${shortName(state.opening.target)}`), nowBar(steps), timeline(steps));
+}
+
+// The list on the left
+
+function row(item, icon) {
+  const job = state.jobs[item.path];
+  const steps = state.approving[item.path] || job?.steps || [];
+  const live = steps.find((step) => step.state === "live");
+  const draft = liveDraft(item);
+  const says = icon === "live" ? (live ? stepName(live) : "Starting")
+    : icon === "wait" || icon === "ok" ? "" : job?.error ? "AI stopped" : draft?.status === "failed" ? "The draft failed a check" : "Ready for your review";
+  return h("button", { key: item.path, type: "button", class: "row", "aria-current": item.path === ui.selected && ui.view === "file" ? "true" : null, onclick: () => pick(item.path) },
+    icons[icon](), h("span", {}, h("strong", {}, item.data), h("small", {}, item.path), says && h("small", { class: `says ${icon}` }, says)));
+}
+
+function pick(path) {
+  const moved = path !== ui.selected || ui.view !== "file";
+  Object.assign(ui, { selected: path, view: "file", list: false, notice: "", rejecting: "" });
+  history.replaceState(null, "", `#${encodeURIComponent(path)}`);
+  render();
+  if (moved) scrollTo(0, 0);
+}
+
+function groups() {
+  const found = { you: [], working: [], todo: [], done: [] };
+  for (const item of state.items) found[place(item)].push(item);
+  return found;
+}
+
+function sidebar() {
+  const { you, working, todo, done } = groups();
+  const group = (key, title, items, cls) => items.length > 0 && h("section", { key },
+    h("h2", { class: cls }, title, h("span", {}, items.length)),
+    items.map((item) => row(item, cls === "you" && (state.jobs[item.path]?.error || item.draft?.status === "failed") ? "bad" : { you: "you", live: "live", done: "ok" }[cls] || "wait")));
+  const all = state.items.length;
+  const ms = state.milestones;
+  const summary = [you.length && `${you.length} need${you.length === 1 ? "s" : ""} you`, working.length && `${working.length} in progress`, `${todo.length} to fix`].filter(Boolean).join(", ");
+  return h("nav", { key: "list", class: ui.list ? "list open" : "list", "aria-label": "Files" },
+    h("button", { type: "button", class: "list-toggle", "aria-expanded": String(ui.list), onclick: () => { ui.list = !ui.list; render(); } },
+      h("span", {}, h("strong", {}, "All files"), h("small", {}, summary)), h("span", { class: "chevron" })),
+    h("div", { class: "groups" },
+      state.ai_triage?.running && h("p", { class: "with-icon triage", role: "status" }, icons.live(), state.ai_triage.message || "AI is reading the files"),
+      group("you", "Needs you", you, "you"), group("working", "AI is working", working, "live"),
+      group("todo", "To fix, most urgent first", todo, ""), group("done", "Upgraded", done, "done"),
+      all > 0 && h("section", { key: "progress", class: "progress" },
+        h("p", {}, `${done.length} of ${all} upgraded`), h("div", { class: "bar" }, h("i", { style: { width: `${(100 * done.length) / all}%` } })),
+        ms?.items?.length > 0 && h("div", { id: "milestones" },
+          ms.items.map((each) => h("p", { key: each.key }, h("strong", {}, `${each.label} by ${day(each.deadline)}`),
+            h("span", { class: { "At risk": "you-text", Overdue: "bad-text" }[each.status] || "" }, `${each.upgraded} of ${each.total} upgraded. ${each.status}.`))),
+          h("p", {}, ms.notice)))));
+}
+
+// One file
+
+const chips = (item) => item.algorithms.length > 0 && h("p", { class: "swap" },
+  item.algorithms.map((name) => h("span", { class: "from" }, name)),
+  !item.upgraded && item.becomes.length > 0 && [icons.arrow(), item.becomes.map((name) => h("span", { class: "to" }, name))]);
+
+function head(item) {
+  return [h("h1", {}, item.data), h("p", { class: "path" }, item.path, item.owner && item.owner !== "Unassigned" && h("span", {}, `Owner: ${item.owner}`))];
+}
+
+function background(item) {
+  const urgent = item.band === "Plan" ? "How urgent this is" : "Why this is urgent";
+  const out = [];
+  if (item.step && item.draftable && !item.upgraded) out.push(fold("step", "What has to change", h("p", {}, rich(item.step))));
+  if (item.parts.length && !item.upgraded) {
+    out.push(fold("score", `${urgent}: ${item.score} of 100`, h("ul", { class: "score" }, item.parts.map((part) =>
+      h("li", {}, h("span", {}, part.reason), h("small", {}, `${part.label}, ${part.points} of ${part.out_of}`))))));
   }
   if (item.findings.length) {
-    parts.push(h("h3", {}, item.upgraded ? "Still used to read old records" : "What the scan found"),
-      h("div", { className: "scroll" }, h("table", {}, item.findings.map((f) =>
-        h("tr", {}, h("td", { className: "points" }, f.file === item.path ? `Line ${f.line}` : `${f.file}, line ${f.line}`), h("td", {}, h("code", {}, f.snippet), h("br"), h("span", { className: "soft" }, f.message)))))));
+    out.push(fold("found", item.upgraded ? "Still used to read old records" : `Where the old crypto is: ${count(item.findings.length, "place")}`,
+      h("ul", { class: "found" }, item.findings.map((f) => h("li", {},
+        h("small", {}, f.file === item.path ? `Line ${f.line}` : `${f.file}, line ${f.line}`), f.snippet && h("code", {}, f.snippet), h("p", {}, f.message))))));
   }
-  return [...parts, ...draftSection(item)];
-}
-
-function draftSection(item) {
-  const job = state.jobs[item.path];
-  if (job?.running) {
-    return [h("h3", {}, "Draft"), h("p", { id: "progress", role: "status" }, `${job.message}. This usually takes a minute or two.`)];
-  }
-  const out = [h("h3", {}, "Draft")];
-  if (job?.error) out.push(h("p", { className: "now", style: "white-space:pre-wrap" }, job.error));
-  const draft = item.draft;
-  const active = draft && draft.status !== "rejected" && !(draft.status === "approved" && !item.upgraded);
-  if (!active) {
-    if (draft?.status === "rejected") out.push(h("p", {}, `${draft.reviewer} rejected the last draft: ${draft.reason}`));
-    if (!item.draftable) return item.upgraded ? [] : [...out, h("p", {}, "This one needs a person. Follow the step above.")];
-    if (!state.can_draft) {
-      return [...out, h("p", {}, state.ai?.providers?.length
-        ? "Sign in to Antigravity or Claude at the top of the page to draft a replacement." : state.ai?.message || "AI is turned off.")];
-    }
-    return [...out, h("p", { style: "margin-bottom:12px" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
-  }
-
-  out.push(h("p", {}, draft.summary), h("p", { className: "soft", style: "margin-top:8px" }, `Written by ${draft.written_by}`));
-  for (const [title, lines] of [["Look closely at", draft.look_closely_at], ["Before release", draft.before_release]]) {
-    if (lines.length) out.push(h("h3", {}, title), h("ul", {}, lines.map((l) => h("li", {}, l))));
-  }
-  if (draft.also.length) out.push(h("p", { style: "margin-top:12px" }, `It also changes ${draft.also.join(" and ")}.`));
-  const tries = draft.attempts === 1 ? "first attempt" : `attempt ${draft.attempts}`;
-  out.push(h("h3", {}, `Checks, ${tries}`), h("table", {}, draft.checks.map((c) =>
-    h("tr", { className: c.passed === false ? "fail" : "" },
-      h("td", { className: `points ${c.passed ? "done" : c.passed === null ? "next" : "now"}` }, c.passed ? "Pass" : c.passed === null ? "Not run" : "Fail"),
-      h("td", { className: "name" }, c.name),
-      h("td", {}, c.passed !== false ? c.detail : h("pre", {}, c.detail))))));
-  out.push(h("h3", {}, "Changes"), diffView(draft.diff));
-
-  if (draft.status === "approved") {
-    out.push(h("h3", {}, "Decision"), h("p", {}, `${draft.reviewer} approved this on ${when(draft.decided)}.`));
-    return out;
-  }
-  out.push(h("h3", {}, "Your decision"));
-  if (draft.status === "failed") {
-    out.push(h("p", { style: "margin-bottom:12px" }, "This draft failed a check, so it can't be approved."), ...draftForm(item, "Draft again"));
-    return out;
-  }
-  out.push(decisionForm(draft));
   return out;
 }
 
-function draftForm(item, label) {
-  if (!item.tests) return [draftButton(item, label)];
-  const box = h("input", { type: "checkbox", checked: state.run_tests });
-  return [h("label", { className: "check" }, box, h("span", {}, "Also run the project's tests: ", h("code", {}, item.tests),
-    state.run_tests ? "" : ". This runs the project's code on your computer, so only tick it if you trust the project.")), draftButton(item, label, box)];
+function draftButton(item, label) {
+  if (!state.can_draft) {
+    if (!state.ai?.providers?.length) return h("p", { class: "soft" }, state.ai?.message || "AI is turned off, so pqshift can't draft this.");
+    return h("div", { class: "go" }, h("button", { type: "button", class: "pri", popovertarget: "ai-pop" }, signingIn(state) ? "Finish signing in" : "Sign in to AI to draft the fix"));
+  }
+  const on = ui.tests[item.path] ?? Boolean(state.run_tests);
+  return h("div", { class: "go" },
+    h("button", { type: "button", class: "pri", disabled: ui.sending === "draft", onclick: () => attempt("draft", async () => {
+      state.jobs[item.path] = await call("/api/draft", { path: item.path, run_tests: Boolean(item.tests) && on });
+    }) }, label),
+    item.tests && h("label", { class: "tick" },
+      h("input", { type: "checkbox", checked: on, onchange: (event) => { ui.tests[item.path] = event.target.checked; render(); } }),
+      h("span", {}, "Run the project's tests too", h("small", {}, h("code", {}, item.tests),
+        !state.run_tests && h("span", {}, " This runs the project's code on your computer, so only tick it if you trust the project.")))));
 }
 
-function draftButton(item, label, box) {
-  const button = h("button", { type: "button", className: "act" }, label);
-  button.onclick = async () => {
-    button.disabled = true;
-    notify();
-    try {
-      state.jobs[item.path] = await call("/api/draft", { path: item.path, run_tests: box ? box.checked : false });
-    } catch (error) {
-      notify(error.message);
-    }
-    render();
-    watchJobs();
-  };
-  return button;
+const isTime = (part) => part.label === "Time";
+
+function beforeScreen(item) {
+  const last = item.draft;
+  const job = state.jobs[item.path];
+  return [
+    ...head(item), chips(item),
+    item.review_note && h("p", { class: "box you" }, rich(item.review_note)),
+    job?.error && h("div", { class: "box bad", role: "alert" }, h("strong", {}, "AI stopped before it finished"), h("p", { class: "output" }, job.error)),
+    last?.status === "rejected" && h("p", { class: "box" }, h("strong", {}, `${last.reviewer} rejected the last draft. `), last.reason),
+    item.draftable
+      ? [item.parts.filter(isTime).map((part) => h("p", { class: "lead" }, part.reason)), draftButton(item, last || job?.error ? "Draft it again" : "Draft the fix with AI"),
+        h("p", { class: "soft" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve.")]
+      : h("div", { class: "box you" }, h("strong", {}, "This one needs a person"), h("p", {}, rich(item.step))),
+    h("div", { class: "folds" }, job?.error && job.steps?.length > 0 && fold("trail", "What AI did before it stopped", timeline(job.steps.filter((step) => step.state !== "wait"))), background(item)),
+  ];
 }
 
-function decisionForm(draft) {
-  const name = h("input", { name: "reviewer", autocomplete: "name", required: true });
-  const reason = h("input", { name: "reason" });
-  const approve = h("button", { type: "submit", className: "act" }, "Approve and apply");
-  const reject = h("button", { type: "button", className: "act quiet" }, "Reject");
-  const form = h("form", {}, h("label", {}, "Your name", name), approve,
-    h("label", { className: "wide" }, "Reason, if you reject it", reason), reject);
-  const send = async (path, body, label, button) => {
-    const old = button.textContent;
-    approve.disabled = reject.disabled = true;
-    button.textContent = label;
-    notify();
-    try {
-      await call(path, body);
-      await refresh();
-    } catch (error) {
-      await refresh();
-      notify(error.message);
-      button.textContent = old;
-      approve.disabled = reject.disabled = false;
-    }
-  };
-  form.onsubmit = (event) => {
-    event.preventDefault();
-    send("/api/approve", { draft: draft.id, reviewer: name.value, sha256: draft.after_sha256 }, "Checking again, then applying", approve);
-  };
-  reject.onclick = () => {
-    reason.required = true;
-    if (form.reportValidity()) send("/api/reject", { draft: draft.id, reviewer: name.value, reason: reason.value }, "Rejecting", reject);
-    reason.required = false;
-  };
-  return form;
+function workingScreen(item) {
+  const steps = [...(state.jobs[item.path].steps || []), { key: "review", attempt: 0, state: "wait", seconds: 0 }];
+  return [...head(item), nowBar(steps), timeline(steps), h("p", { class: "soft" }, "You can open another file while this runs.")];
 }
 
 function diffView(text) {
-  const box = h("pre", { className: "diff", tabIndex: 0 }, text.split("\n").slice(2).map((line) => {
-    const cls = line.startsWith("@@") || line.startsWith("--- ") || line.startsWith("+++ ")
-      ? "mark"
-      : line[0] === "+" ? "add" : line[0] === "-" ? "cut" : "";
-    return h("div", { className: cls }, line || " ");
-  }));
-  box.setAttribute("aria-label", "Changes, line by line");
-  return box;
+  return h("pre", { class: "code diff", tabindex: "0", "aria-label": "Changes, line by line" }, text.split("\n").slice(2).map((line) =>
+    h("div", { class: /^(@@|--- |\+\+\+ )/.test(line) ? "mark" : line[0] === "+" ? "add" : line[0] === "-" ? "cut" : "" }, line || " ")));
 }
 
-const when = (time) => new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+function checksFold(draft) {
+  const skipped = draft.checks.filter((check) => check.passed === null).length;
+  const passed = draft.checks.filter((check) => check.passed).length;
+  const failed = draft.checks.length - passed - skipped;
+  const title = failed ? `${count(passed, "check")} passed, ${failed} failed` : skipped ? `${count(passed, "check")} passed, ${skipped} not run` : `All ${passed} checks passed`;
+  return fold("checks", title, h("ul", { class: "checks" }, draft.checks.map((check) => h("li", {},
+    icons[check.passed ? "ok" : check.passed === null ? "skip" : "bad"](), h("span", {}, check.passed === null ? check.name.replace(/ pass$/, "") : check.name, h("small", { class: check.passed === false ? "output" : "" }, check.detail))))));
+}
 
-function renderMilestones() {
-  const box = byId("milestones");
-  const ms = state.milestones;
-  if (!ms || !Array.isArray(ms.items) || !ms.items.length) {
-    box.hidden = true;
-    box.replaceChildren();
+function historyFold(draft) {
+  const steps = draft.steps || [];
+  const time = steps.length ? `, ${clock(total(steps))}` : "";
+  return fold("history", `How AI got here: ${count(draft.attempts, "attempt")}${time}`, h("p", {}, `Written by ${draft.written_by}.`), steps.length > 0 && timeline(steps));
+}
+
+const todoFold = (draft, open) => draft.before_release.length > 0
+  && h("details", { key: "release", open }, h("summary", {}, `Before you release: ${count(draft.before_release.length, "thing")} to do`), lines(draft.before_release));
+
+function reviewScreen(item, draft) {
+  const untested = draft.checks.filter((check) => check.passed === null);
+  return [
+    ...head(item), chips(item), h("p", { class: "lead" }, rich(draft.summary)),
+    untested.map((check) => h("p", { class: "box you" }, h("strong", {}, "The project's tests have not run on this code. "), check.detail.replace(/^Not run\. /, ""))),
+    draft.look_closely_at.length > 0 && [h("h2", {}, "Look at these yourself"), h("ul", { class: "look" }, draft.look_closely_at.map((line) =>
+      h("li", {}, h("label", {}, h("input", { type: "checkbox" }), h("span", {}, rich(line))))))],
+    h("h2", {}, "What changed"),
+    draft.also.length > 0 && h("p", { class: "soft" }, `It also changes ${draft.also.join(" and ")}.`),
+    diffView(draft.diff),
+    h("div", { class: "folds" }, checksFold(draft), todoFold(draft), historyFold(draft), background(item)),
+  ];
+}
+
+function decisionBar(item, draft) {
+  const steps = state.approving[item.path];
+  if (steps || ui.sending === "approve") {
+    const checks = steps?.find((step) => step.checks)?.checks || [];
+    const live = checks.findIndex((check) => check.state === "live");
+    const saving = steps?.some((step) => step.key === "apply" && step.state === "live");
+    return h("div", { key: "wait", class: "decide busy", role: "status" }, icons.live(),
+      h("span", {}, saving ? "Saving it to your code" : live >= 0 ? `Checking it once more, ${live + 1} of ${checks.length}: ${checks[live].name}` : "Checking it once more before it changes your code"));
+  }
+  const rejecting = ui.rejecting === draft.id;
+  const send = (kind, more) => attempt(kind, () => call(`/api/${kind}`, { draft: draft.id, reviewer: ui.name, ...more }));
+  return h("form", { key: `decide-${draft.id}`, class: "decide", onsubmit: async (event) => {
+    event.preventDefault();
+    const reason = event.target.elements.reason?.value;
+    if (rejecting ? await send("reject", { reason }) : await send("approve", { sha256: draft.after_sha256 })) ui.rejecting = "";
+    render();
+  } },
+  h("label", { key: "name" }, h("span", {}, "Your name"), h("input", { name: "reviewer", autocomplete: "name", required: true, value: ui.name, oninput: (event) => { ui.name = event.target.value; } })),
+  rejecting && h("label", { key: "reason", class: "grow" }, h("span", {}, "What should the next draft do better?"), h("input", { name: "reason", required: true, autocomplete: "off" })),
+  h("button", { key: "yes", type: "submit", class: "pri", disabled: Boolean(ui.sending) }, rejecting ? "Reject this draft" : "Approve and apply"),
+  h("button", { key: "no", type: "button", class: "sec", disabled: Boolean(ui.sending), onclick: () => {
+    ui.rejecting = rejecting ? "" : draft.id;
+    render();
+    if (!rejecting) document.querySelector(ui.name ? ".decide [name=reason]" : ".decide [name=reviewer]")?.focus();
+  } }, rejecting ? "Cancel" : "Reject"));
+}
+
+function failedScreen(item, draft) {
+  const failed = draft.checks.find((check) => check.passed === false);
+  return [
+    ...head(item), chips(item),
+    h("div", { class: "box bad" }, h("strong", {}, `The draft failed a check after ${count(draft.attempts, "attempt")}`),
+      failed && [h("p", {}, failed.name), h("p", { class: "output" }, failed.detail)], h("p", {}, "It can't be approved, and your code has not changed.")),
+    draftButton(item, "Draft it again"),
+    h("div", { class: "folds" }, historyFold(draft), checksFold(draft), fold("diff", "What AI tried", h("p", {}, rich(draft.summary)), diffView(draft.diff)), background(item)),
+  ];
+}
+
+function upgradedScreen(item, draft) {
+  return [
+    ...head(item),
+    h("div", { class: "box ok" }, h("strong", {}, "Upgraded"),
+      h("p", {}, item.findings.length
+        ? `New data uses the approved algorithms. Records saved earlier still depend on ${item.algorithms.join(" and ")} until you re-encrypt or re-sign them.`
+        : "New data uses the approved algorithms, and no RSA or ECC is left in this file."),
+      draft?.reviewer && h("p", {}, `${draft.reviewer} approved it on ${when(draft.decided)}.`)),
+    h("div", { class: "folds" }, draft && [todoFold(draft, true), fold("diff", "What changed", h("p", {}, rich(draft.summary)), diffView(draft.diff)), checksFold(draft), historyFold(draft)], background(item)),
+  ];
+}
+
+function filePane(item) {
+  if (!item) return h("main", { key: "none" }, h("div", { class: "pad" }, h("h1", {}, "There is nothing to fix here"), h("p", { class: "lead" }, state.headline)));
+  const draft = liveDraft(item);
+  const job = state.jobs[item.path];
+  let screen = "before";
+  if (job?.running) screen = "working";
+  else if (item.upgraded) screen = "upgraded";
+  else if (draft && !job?.error) screen = draft.status === "failed" ? "failed" : "review";
+  const body = {
+    before: () => beforeScreen(item), working: () => workingScreen(item), upgraded: () => upgradedScreen(item, draft),
+    failed: () => failedScreen(item, draft), review: () => reviewScreen(item, draft),
+  }[screen]();
+  return h("main", { key: `${item.path} ${screen} ${draft?.id || ""}` }, h("div", { class: "pad" }, body), screen === "review" && decisionBar(item, draft));
+}
+
+// Decision log and the rest
+
+const back = () => h("button", { type: "button", class: "link back", onclick: () => show("file") }, "Back to the files");
+
+function logPane() {
+  const signed = { valid: ["Signed", "ok-text"], invalid: ["Invalid signature", "bad-text"], unsigned: ["Not signed", "soft"] };
+  const cells = (e) => {
+    const [label, cls] = signed[e.signature_status] || signed.unsigned;
+    return h("tr", {}, h("td", {}, when(e.time)), h("td", {}, e.event), h("td", {}, h("code", {}, e.path)), h("td", {}, e.by),
+      h("td", {}, e.model || ""), h("td", { class: cls }, label), h("td", {}, e.reason || ""));
+  };
+  return h("main", { key: "log" }, h("div", { class: "pad" }, back(), h("h1", {}, "Decision log"),
+    state.log_intact === false && h("p", { class: "box bad", role: "alert" }, "Someone has edited this log. Don't rely on it."),
+    state.log.length ? h("div", { class: "scroll", tabindex: "0", role: "region", "aria-label": "Decision log" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["When", "What", "File", "Who", "AI model", "Signature", "Reason"].map((name) => h("th", { scope: "col" }, name)))),
+      h("tbody", {}, state.log.map(cells)))) : h("p", { class: "lead" }, "Nothing has been decided yet.")));
+}
+
+function otherPane() {
+  return h("main", { key: "other" }, h("div", { class: "pad" }, back(), h("h1", {}, "Other things the scan saw"),
+    h("p", { class: "lead" }, "None of these are work for you right now."),
+    state.aside.filter((group) => group.rows.length).map((group) => h("section", { key: group.title }, h("h2", {}, group.title),
+      h("ul", { class: "found" }, group.rows.map((each) => h("li", {}, h("p", {}, each.text),
+        h("small", {}, each.files.slice(0, 4).join(", "), each.count > 4 && ` and ${each.count - 4} more`))))))));
+}
+
+function render() {
+  if (!state) {
+    draw(byId("notice"), ui.notice);
+    byId("notice").hidden = !ui.notice;
     return;
   }
-  box.hidden = false;
-  box.replaceChildren(
-    h("p", { className: "soft" }, ms.notice),
-    h("div", { className: "milestone-grid" }, ms.items.map((m) =>
-      h("div", { className: "milestone-card" },
-        h("div", { className: "milestone-head" },
-          h("strong", {}, `${m.label} (${m.deadline})`),
-          h("span", { className: `milestone-status ${milestoneTone[m.status] || "plan"}` }, m.status)),
-        h("div", { className: "soft" }, `${m.scope}. ${m.upgraded}/${m.total} upgraded, ${m.remaining} left, ${m.days_left} days left.`))))
-  );
-}
-
-function renderLog() {
-  const sigLabels = { valid: ["Signed", "done"], invalid: ["Invalid signature", "now"], unsigned: ["Unsigned", "soft"] };
-  byId("log-title").textContent = state.log_intact === false ? "Decision log. Warning: someone has edited it." : `Decision log (${state.log.length})`;
-  byId("log").replaceChildren(...state.log.map((e) => {
-    const [label, cls] = sigLabels[e.signature_status] || sigLabels.unsigned;
-    return h("tr", {},
-      h("td", {}, when(e.time)),
-      h("td", {}, e.event),
-      h("td", {}, e.path),
-      h("td", {}, e.by),
-      h("td", { className: "soft" }, e.model || ""),
-      h("td", { className: cls }, label),
-      h("td", {}, e.reason || ""));
-  }));
-}
-
-// While a scan or a draft runs, update its progress line. Redraw fully only when a phase shifts or a job ends,
-// so typing in any input field is preserved.
-function watchJobs() {
-  const running = (s) => s.opening.running || s.ai_setup?.running || s.ai_login?.running || s.ai?.login_running || s.ai_triage?.running || Object.values(s.jobs).some((j) => j.running);
-  if (polling || !running(state)) return;
-  const seq = ++pollSeq;
-  polling = setInterval(async () => {
-    let now;
-    try { now = await call("/api/jobs"); } catch { return; }
-    if (seq !== pollSeq || !polling) return;
-    const prevKey = loginStateKey();
-    const wasOpening = state.opening.running;
-    const wasSetup = state.ai_setup?.running;
-    const wasLogin = state.ai_login?.running || state.ai?.login_running;
-    const wasTriage = state.ai_triage?.running;
-    const ended = (wasOpening && !now.opening.running)
-      || (wasSetup && !now.ai_setup?.running)
-      || (wasLogin && !now.ai_login?.running)
-      || (wasTriage && !now.ai_triage?.running)
-      || Object.keys(now.jobs).some((p) => state.jobs[p]?.running && !now.jobs[p].running);
-    Object.assign(state, now);
-    const nextKey = loginStateKey();
-    if (state.opening.running) byId("working").textContent = state.opening.message;
-    const line = byId("progress");
-    if (line && now.jobs[selected]) line.textContent = `${now.jobs[selected].message}. This usually takes a minute or two.`;
-    for (const el of document.querySelectorAll(".login-status")) {
-      if (now.ai_login?.running || now.ai_setup?.running) el.textContent = loginMessage();
-    }
-
-    const active = document.activeElement;
-    const typingInDetail = active && byId("detail").contains(active) && active.tagName === "INPUT";
-    const typingInCode = active && active.dataset?.role === "login-code";
-
-    if (ended || !running(now)) {
-      clearInterval(polling);
-      polling = null;
-      pollSeq += 1;
-      if (wasOpening && now.opening.error) {
-        lastOpeningError = now.opening.error;
-        notify(now.opening.error);
-      }
-      if (typingInDetail) {
-        const fresh = await call("/api/state").catch(() => null);
-        if (fresh) {
-          state = fresh;
-          renderAi();
-          byId("queue").replaceChildren(...state.items.map(queueRow));
-          renderLog();
-          pendingDetailRender = true;
-        }
-        watchJobs();
-      } else {
-        await refresh();
-      }
-      return;
-    }
-
-    if (prevKey !== nextKey && !typingInCode) renderAi();
-  }, 1000);
-}
-
-async function openProject(target) {
-  notify();
-  lastOpeningError = "";
-  try {
-    state.opening = await call("/api/open", { target });
-    selected = null;
-  } catch (error) {
-    notify(error.message);
+  drawTop();
+  const everyone = groups();
+  if (!state.items.some((item) => item.path === ui.selected)) {
+    ui.selected = [...everyone.you, ...everyone.working, ...everyone.todo, ...everyone.done][0]?.path ?? null;
   }
-  render();
-  watchJobs();
+  const item = state.items.find((each) => each.path === ui.selected);
+  const note = state.note && state.note !== state.ai?.message ? state.note : "";
+  byId("notice").hidden = !ui.notice;
+  draw(byId("notice"), ui.notice && [h("span", {}, ui.notice), h("button", { type: "button", class: "link", onclick: () => { ui.notice = ""; render(); } }, "Close")]);
+  draw(byId("app"), state.opening.running ? openingScreen() : !state.project ? startScreen()
+    : h("div", { key: "body", class: "body" }, sidebar(), h("div", { class: "pane" }, note && ui.view === "file" && h("p", { class: "note" }, note),
+      ui.view === "log" ? logPane() : ui.view === "other" ? otherPane() : filePane(item))));
+  document.title = state.opening.running ? "Opening | pqshift" : state.project ? `${state.project} | pqshift` : "pqshift";
 }
 
-byId("open").onsubmit = (event) => {
-  event.preventDefault();
-  openProject(byId("target").value);
-};
-for (const button of document.querySelectorAll("[data-target]")) button.onclick = () => openProject(button.dataset.target);
-
-byId("detail").addEventListener("focusout", (event) => {
-  if (pendingDetailRender && (!event.relatedTarget || !byId("detail").contains(event.relatedTarget))) {
-    pendingDetailRender = false;
-    render();
-  }
-});
-
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 refresh();
