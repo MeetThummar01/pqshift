@@ -132,16 +132,26 @@ def describe(
     lock=None,
 ) -> str:
     """Fill in what each site protects and what to do. Returns a note if AI could not be used."""
-    for site in report.sites:
-        if site.path not in project.assets and site.path not in project.guesses and (guess := _guess(site)):
-            project.guesses[site.path] = guess
-        site.step = site.step or default_step(site, project)
+    def _prepare() -> list[Site]:
+        for site in report.sites:
+            if site.path not in project.assets and site.path not in project.guesses and (guess := _guess(site)):
+                project.guesses[site.path] = guess
+            site.step = site.step or default_step(site, project)
+        if not ask:
+            return []
+        unread_sites = [s for s in report.sites if not (s.connection or s.legacy_only or s.action == rules.KEY or s.path in project.assets)]
+        if len(unread_sites) > MAX_FILES:
+            by_risk = {item.site.path: item.score for item in ranking.rank(project, unread_sites)}
+            unread_sites.sort(key=lambda s: (-by_risk.get(s.path, 0), not s.harvestable, s.path))
+        return unread_sites
+
+    if lock:
+        with lock:
+            unread = _prepare()
+    else:
+        unread = _prepare()
     if not ask:
         return ""
-    unread = [s for s in report.sites if not (s.connection or s.legacy_only or s.action == rules.KEY or s.path in project.assets)]
-    if len(unread) > MAX_FILES:
-        by_risk = {item.site.path: item.score for item in ranking.rank(project, unread)}
-        unread.sort(key=lambda s: (-by_risk.get(s.path, 0), not s.harvestable, s.path))
     unread, left = unread[:MAX_FILES], len(unread) - MAX_FILES
     cache_file = project.state_dir / "read.json"
     cache = _load(cache_file)

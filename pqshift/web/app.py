@@ -71,6 +71,7 @@ def create_app(
     active_login: dict[str, object] = {"session": None, "cancelled": False}
     active_setup: dict[str, bool] = {"cancelled": False}
     ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
+    approvals: dict[str, int] = {"count": 0}
     lock = threading.RLock()
 
     def current_ai(refresh: bool = False) -> dict:
@@ -114,6 +115,8 @@ def create_app(
                 raise review.ReviewError("Antigravity setup, sign-in, or triage is in progress. Finish that first, then open a project.")
             if any(job["running"] for job in jobs.values()):
                 raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
+            if approvals["count"] > 0:
+                raise review.ReviewError("An approval is in progress. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
         threading.Thread(target=_open, args=(link,), daemon=True).start()
 
@@ -551,7 +554,17 @@ def create_app(
 
     @app.post("/api/approve")
     def approve():
-        space().approve(_field("draft"), _field("reviewer"), _field("sha256"))
+        draft_id, reviewer, sha256 = _field("draft"), _field("reviewer"), _field("sha256")
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
+            now = space()
+            approvals["count"] += 1
+        try:
+            now.approve(draft_id, reviewer, sha256)
+        finally:
+            with lock:
+                approvals["count"] -= 1
         return jsonify(ok=True)
 
     @app.post("/api/reject")

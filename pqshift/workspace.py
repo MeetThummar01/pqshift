@@ -102,8 +102,8 @@ class Workspace:
         return self.reviews.save(site, before, result)
 
     def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
+        record = self.reviews.approve(draft_id, reviewer, seen_sha256)
         with self._lock:
-            record = self.reviews.approve(draft_id, reviewer, seen_sha256)
             for path in (record["path"], *(edit["path"] for edit in record.get("edits", []))):
                 scanner.rescan(self.project, self.report, path)
             for site in self.report.sites:

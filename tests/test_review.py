@@ -264,3 +264,101 @@ def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypat
     reviews.log_path.write_text("not-json\n", encoding="utf-8")
     entries, intact = reviews.history()
     assert entries == [] and intact is False
+
+
+def test_api_state_does_not_block_while_approve_runs_slow_tests(project, monkeypatch):
+    import threading
+
+    tested = project.with_tests(True)
+    site = scanner.scan(tested)[0]
+    draft = drafter.write_draft(tested, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    record = review.Reviews(tested).save(site, RSA_VAULT, draft)
+
+    app = web.create_app(str(tested.root), ai="off", run_tests=True)
+    app.config["OPEN"](str(tested.root))
+    client = app.test_client()
+    for _ in range(200):
+        if client.get("/api/state").get_json()["project"] is not None:
+            break
+        time.sleep(0.05)
+
+    entered, release = threading.Event(), threading.Event()
+    orig_check_tests = checks.check_tests
+
+    def slow_check_tests(copy, folder, command):
+        entered.set()
+        release.wait(timeout=3.0)
+        return orig_check_tests(copy, folder, command)
+
+    monkeypatch.setattr(checks, "check_tests", slow_check_tests)
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    approve_res = {}
+
+    def do_approve():
+        resp = app.test_client().post(
+            "/api/approve",
+            json={"draft": record["id"], "reviewer": "Priya", "sha256": record["after_sha256"]},
+            headers=headers,
+        )
+        approve_res["status"] = resp.status_code
+
+    t = threading.Thread(target=do_approve)
+    t.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        t0 = time.monotonic()
+        state_resp = client.get("/api/state")
+        elapsed = time.monotonic() - t0
+        assert state_resp.status_code == 200
+        assert elapsed < 1.0, f"/api/state blocked for {elapsed:.2f}s during approval"
+
+        # Opening another project while an approval is in flight is rejected.
+        open_resp = client.post("/api/open", json={"target": str(tested.root)}, headers=headers)
+        assert open_resp.status_code == 409
+    finally:
+        release.set()
+        t.join(timeout=10.0)
+
+    assert approve_res.get("status") == 200
+    assert client.get("/api/state").get_json()["items"][0]["upgraded"] is True
+
+
+def test_concurrent_reject_during_approve_tests_is_not_overwritten(project, monkeypatch):
+    import threading
+
+    tested = project.with_tests(True)
+    site = scanner.scan(tested)[0]
+    draft = drafter.write_draft(tested, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    reviews = review.Reviews(tested)
+    record = reviews.save(site, RSA_VAULT, draft)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def failing_slow_tests(copy, folder, command):
+        entered.set()
+        release.wait(timeout=5.0)
+        return checks.Check(review.TESTS, False, "simulated failure")
+
+    monkeypatch.setattr(checks, "check_tests", failing_slow_tests)
+    err = {}
+
+    def do_approve():
+        try:
+            reviews.approve(record["id"], "Priya", record["after_sha256"])
+        except review.ReviewError as exc:
+            err["msg"] = str(exc)
+
+    t = threading.Thread(target=do_approve)
+    t.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        reviews.reject(record["id"], "Priya", "Wrong info string")
+    finally:
+        release.set()
+        t.join(timeout=10.0)
+
+    assert "rejected" in err.get("msg", "")
+    final = reviews.get(record["id"])
+    assert final["status"] == review.REJECTED
+    assert final["reason"] == "Wrong info string"
+    assert current(tested) == RSA_VAULT

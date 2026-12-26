@@ -20,6 +20,7 @@ from pqshift.scanner import Finding, Site
 READY, FAILED, APPROVED, REJECTED = "ready", "failed", "approved", "rejected"
 TESTS = "The project's tests pass"
 _lock = threading.RLock()
+_approve_lock = threading.RLock()
 
 
 class ReviewError(Exception):
@@ -96,7 +97,8 @@ class Reviews:
         path = self.drafts_dir / f"{draft_id}.json"
         if not re.fullmatch(r"[0-9a-f-]+", draft_id) or not path.is_file():
             raise ReviewError(f"There is no draft {draft_id}.")
-        return json.loads(path.read_text(encoding="utf-8"))
+        with _lock:
+            return json.loads(path.read_text(encoding="utf-8"))
 
     def latest(self, path: str) -> dict | None:
         """Return the newest draft for a source file."""
@@ -104,11 +106,12 @@ class Reviews:
 
     def latest_by_path(self) -> dict[str, dict]:
         """Return the newest draft for every source file in a single pass."""
-        newest: dict[str, dict] = {}
-        for file in sorted(self.drafts_dir.glob("*.json")):
-            record = json.loads(file.read_text(encoding="utf-8"))
-            newest[record["path"]] = record
-        return newest
+        with _lock:
+            newest: dict[str, dict] = {}
+            for file in sorted(self.drafts_dir.glob("*.json")):
+                record = json.loads(file.read_text(encoding="utf-8"))
+                newest[record["path"]] = record
+            return newest
 
     def approved(self) -> list[dict]:
         """Return the newest draft of each file, where that draft was approved."""
@@ -130,46 +133,61 @@ class Reviews:
         source file has changed since then, nothing is written.
         """
         reviewer = _named(reviewer)
-        with _lock:
-            record = self.get(draft_id)
-            if record["status"] != READY:
-                raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
-            if not fingerprint(record) == record["after_sha256"] == seen_sha256:
-                raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
-            self._unchanged(record, "has changed since this draft was written")
+        with _approve_lock:
+            with _lock:
+                record = self.get(draft_id)
+                if record["status"] != READY:
+                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                if not fingerprint(record) == record["after_sha256"] == seen_sha256:
+                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+                self._unchanged(record, "has changed since this draft was written")
 
-            # Other files may have changed since the draft was tested, so test it again.
-            edits = tuple(Edit(**edit) for edit in record.get("edits", []))
-            findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
-            site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
-            project = self.project.with_tests(record.get("tested", self.project.run_tests))
-            results = checks.run_all(project, site, record["before"], record["after"], edits)
-            record["checks"] = [asdict(check) for check in results]
-            if results[-1].passed is False:
-                record["status"] = FAILED
+                phase1_key = (record["path"], record["before"], record.get("tested"))
+                edits = tuple(Edit(**edit) for edit in record.get("edits", []))
+                findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
+                site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
+                project = self.project.with_tests(record.get("tested", self.project.run_tests))
+                before, after = record["before"], record["after"]
+
+            # Run checks outside _lock so state reads and rejections are not blocked by slow test suites.
+            results = checks.run_all(project, site, before, after, edits)
+
+            with _lock:
+                record = self.get(draft_id)
+                if record["status"] != READY:
+                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                if (
+                    not fingerprint(record) == record["after_sha256"] == seen_sha256
+                    or (record["path"], record["before"], record.get("tested")) != phase1_key
+                ):
+                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+
+                record["checks"] = [asdict(check) for check in results]
+                if results[-1].passed is False:
+                    record["status"] = FAILED
+                    self._write(record)
+                    self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
+                    raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
+                self._unchanged(record, "changed while the checks ran")
+
+                targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
+                targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
+                written: list[tuple[Path, str]] = []
+                try:
+                    for dest, original, updated in targets:
+                        _replace(dest, updated)
+                        written.append((dest, original))
+                except OSError as error:
+                    for dest, original in reversed(written):
+                        try:
+                            _replace(dest, original)
+                        except OSError:
+                            pass
+                    raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
+                record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
                 self._write(record)
-                self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
-                raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
-            self._unchanged(record, "changed while the checks ran")
-
-            targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
-            targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
-            written: list[tuple[Path, str]] = []
-            try:
-                for dest, original, updated in targets:
-                    _replace(dest, updated)
-                    written.append((dest, original))
-            except OSError as error:
-                for dest, original in reversed(written):
-                    try:
-                        _replace(dest, original)
-                    except OSError:
-                        pass
-                raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
-            record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
-            self._write(record)
-            self._log("approved and applied", record, by=reviewer)
-        return record
+                self._log("approved and applied", record, by=reviewer)
+                return record
 
     def _unchanged(self, record: dict, problem: str) -> None:
         for item in (record, *record.get("edits", [])):
@@ -207,20 +225,21 @@ class Reviews:
 
     def history(self) -> tuple[list[dict], bool]:
         """Return log entries, oldest first, and whether the chain is unbroken."""
-        previous, entries, intact = "", [], True
-        for line in self._log_lines():
-            try:
-                entry = json.loads(line)
-                if not isinstance(entry, dict) or "previous" not in entry:
+        with _lock:
+            previous, entries, intact = "", [], True
+            for line in self._log_lines():
+                try:
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict) or "previous" not in entry:
+                        intact = False
+                        continue
+                except ValueError:
                     intact = False
                     continue
-            except ValueError:
-                intact = False
-                continue
-            intact = intact and entry["previous"] == previous
-            previous = digest(line)
-            entries.append(entry)
-        return entries, intact
+                intact = intact and entry["previous"] == previous
+                previous = digest(line)
+                entries.append(entry)
+            return entries, intact
 
 
 def _named(reviewer: str) -> str:
