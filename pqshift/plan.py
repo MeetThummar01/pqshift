@@ -52,8 +52,9 @@ def write(project: Project, ranked: list[Ranked], report: Report, note: str = ""
     if todo:
         out += ["## What to fix, most urgent first", "", "| # | Score | When | File | What it protects | Next step |", "|---|---|---|---|---|---|"]
         for number, item in enumerate(todo[:LIMIT], 1):
+            step_text = f"{item.site.review_note}. {item.site.step}" if item.site.review_note else item.site.step
             out.append(
-                f"| {number} | {item.score} | {item.band} | {_code(item.site.path)} | {_plain(item.asset.data)} | {_plain(item.site.step)} |"
+                f"| {number} | {item.score} | {item.band} | {_code(item.site.path)} | {_plain(item.asset.data)} | {_plain(step_text)} |"
             )
         if len(todo) > LIMIT:
             out += ["", f"{len(todo) - LIMIT} more are in the review page."]

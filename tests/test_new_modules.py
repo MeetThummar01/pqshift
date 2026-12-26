@@ -107,12 +107,13 @@ def test_triage_keeps_high_severity_findings_when_ai_suggests_no_change_or_wait(
     # High-severity site must remain in report.sites and ranked list with confirmation marker.
     assert high_site in report.sites and high_site not in report.leave
     assert high_site.draftable is True
-    assert "AI suggested no change, please confirm" in high_site.step
+    assert high_site.review_note == "AI suggested no change, please confirm"
     assert "No change needed." not in high_site.step
     assert "AI suggested no change" not in drafter.build_prompt(project, high_site, "x = 1", [])
     ranked = ranking.rank(project, report.sites, year=2026)
     assert [r.site.path for r in ranked] == ["vault.py"]
     assert ranked[0].score >= 75
+    assert "AI suggested no change, please confirm" in plan.write(project, ranked, report)
 
     # Low-severity site behaves as before and moves to report.leave.
     assert low_site in report.leave and low_site not in report.sites
@@ -176,16 +177,18 @@ def test_triage_blocks_wait_dismissal_and_risk_score_downgrades_on_critical_and_
 
     assert crit_wait in report.sites and crit_wait not in report.waiting
     assert crit_wait.draftable is True
-    assert "AI suggested waiting (Partner bank), please confirm." in crit_wait.step
+    assert crit_wait.review_note == "AI suggested waiting (Partner bank), please confirm"
     assert "Ignore this file." not in crit_wait.step
 
-    # Risk fields on high_downgrade must be floored so score and stored=True are preserved.
+    # Risk fields on high_downgrade must be floored and sensitivity drop flagged via review_note.
     assert high_downgrade in report.sites
-    assert "AI risk rating raised, please confirm." in high_downgrade.step
+    assert high_downgrade.review_note == "AI lowered sensitivity to public, please confirm"
     assert project.asset("secret_handler.py").stored is True
     assert "none are kept" not in drafter.build_prompt(project, high_downgrade, "x = 1", [])
-    ranked = {r.site.path: r for r in ranking.rank(project, report.sites, year=2026)}
+    ranked_list = ranking.rank(project, report.sites, year=2026)
+    ranked = {r.site.path: r for r in ranked_list}
     assert ranked["secret_handler.py"].score >= 65
+    assert "AI lowered sensitivity to public, please confirm" in plan.write(project, ranked_list, report)
 
     # Low-severity wait_for_others still moves to report.waiting.
     assert low_wait in report.waiting and low_wait not in report.sites
@@ -194,7 +197,8 @@ def test_triage_blocks_wait_dismissal_and_risk_score_downgrades_on_critical_and_
     crit_cached = Site("kyc_vault.py", crit_wait.findings, ["RSA"], ["encryption"], draftable=True)
     report2 = Report(sites=[crit_cached])
     triage.describe(project, report2, lambda q: pytest.fail("should use cache"))
-    assert crit_cached in report2.sites and "AI suggested waiting (Partner bank), please confirm." in crit_cached.step
+    assert crit_cached in report2.sites
+    assert crit_cached.review_note == "AI suggested waiting (Partner bank), please confirm"
 
 
 def test_drafter_related_finds_short_stems_and_callers(tmp_path):

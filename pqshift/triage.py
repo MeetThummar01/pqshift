@@ -222,20 +222,19 @@ def _apply(project: Project, report: Report, site: Site, entry: dict) -> None:
     proposed_action = ACTIONS[entry["action"]]
     serious = _has_serious_finding(site)
     guess = project.guesses.get(site.path) or _guess(site)
-    base_step = default_step(site, project) if site.step.startswith(("AI suggested ", "AI risk rating ")) else (site.step or default_step(site, project))
+    site.step = site.step or default_step(site, project)
 
     # Serious findings cannot be dismissed or hidden by untrusted code comments.
     if serious and proposed_action in (rules.WAIT, rules.NONE) and site.action != rules.WAIT:
         if proposed_action == rules.NONE:
-            prefix = "AI suggested no change, please confirm."
+            site.review_note = "AI suggested no change, please confirm"
         else:
             who = re.sub(r"[()]+", "", " ".join(clean["waiting_on"].split()))[:120].strip()
-            prefix = f"AI suggested waiting ({who}), please confirm." if who else "AI suggested waiting, please confirm."
-        site.step = f"{prefix} {base_step}"
+            site.review_note = f"AI suggested waiting ({who}), please confirm" if who else "AI suggested waiting, please confirm"
         if guess is not None:
             project.guesses[site.path] = Asset(
                 site.path, guess.data, guess.sensitivity, guess.protect_years, guess.exposure,
-                guess.stored, guess.owner, source=f"{guess.source or 'guessed'}; {prefix.rstrip('.')}",
+                guess.stored, guess.owner, source=f"{guess.source or 'guessed'}; {site.review_note}",
             )
         return
 
@@ -243,41 +242,50 @@ def _apply(project: Project, report: Report, site: Site, entry: dict) -> None:
     protect_years = entry["protect_years"]
     exposure = entry["exposure"]
     stored = entry["stored"]
-    floored = False
+    sensitivity_lowered = False
+    risk_floored = False
 
     if serious:
         min_sens = SENSITIVITIES.index(guess.sensitivity) if guess else SENSITIVITIES.index("confidential")
         if SENSITIVITIES.index(sensitivity) > min_sens:
             sensitivity = SENSITIVITIES[min_sens]
-            floored = True
+            sensitivity_lowered = True
         if guess is not None:
             if EXPOSURES.index(exposure) > EXPOSURES.index(guess.exposure):
                 exposure = guess.exposure
-                floored = True
+                risk_floored = True
             if protect_years < guess.protect_years:
                 protect_years = guess.protect_years
-                floored = True
+                risk_floored = True
             if guess.stored and not stored:
                 stored = True
-                floored = True
+                risk_floored = True
         else:
             if not stored:
                 stored = True
-                floored = True
+                risk_floored = True
             if site.harvestable:
                 if EXPOSURES.index(exposure) > EXPOSURES.index("partner"):
                     exposure = "partner"
-                    floored = True
+                    risk_floored = True
                 if protect_years < 10:
                     protect_years = 10
-                    floored = True
+                    risk_floored = True
 
-    source = "according to AI (risk floored, please confirm)" if floored else "according to AI"
+    if sensitivity_lowered:
+        site.review_note = f"AI lowered sensitivity to {entry['sensitivity']}, please confirm"
+    elif risk_floored:
+        site.review_note = "AI risk rating floored, please confirm"
+    else:
+        site.review_note = ""
+
+    source = f"according to AI ({site.review_note})" if site.review_note else "according to AI"
     project.guesses[site.path] = Asset(
         site.path, clean["protects"] or site.path, sensitivity, protect_years, exposure,
         stored, "Unassigned", source=source,
     )
-    site.step = f"AI risk rating raised, please confirm. {base_step}" if floored else (entry["step"].strip() or base_step)
+    if not site.review_note:
+        site.step = entry["step"].strip() or site.step
     site.action = proposed_action
     if site.action in (rules.WAIT, rules.NONE):
         report.sites.remove(site)

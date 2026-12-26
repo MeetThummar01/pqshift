@@ -167,15 +167,10 @@ def build_prompt(project: Project, site: Site, source: str, notes: list[str], bu
         f'<file path="{path}">\n{text}\n</file>' for path, text in _related(project, site.path, source)
     )
     builds = "\n\n".join(f'<file path="{path}">\n{text}\n</file>' for path, text in (build or {}).items())
-    goal = re.sub(
-        r"^(?:AI suggested (?:no change|waiting(?: \([^)]*\))?)|AI risk rating raised), please confirm\. ",
-        "",
-        site.step or "Move it to the approved algorithms.",
-    )
     prompt = f"""\
 Rewrite {site.path}.
 
-Goal: {goal}
+Goal: {site.step or "Move it to the approved algorithms."}
 
 What it protects: {asset.data}. Sensitivity: {asset.sensitivity}.
 What its keys do: {", ".join(site.roles)}.
