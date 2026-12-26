@@ -28,6 +28,12 @@ PQC_CLASSES = {
     "ML-DSA-65": ("MLDSA65PrivateKey", "MLDSA65PublicKey"),
     "ML-DSA-87": ("MLDSA87PrivateKey", "MLDSA87PublicKey"),
 }
+_PQC_CLASS_TO_ALG = {cls: alg for alg, classes in PQC_CLASSES.items() for cls in classes}
+_PQC_KEY_BUILDERS = {"generate", "from_seed_bytes", "from_public_bytes"}
+_KEY_LOADERS = {"load_pem_private_key", "load_der_private_key", "load_pem_public_key", "load_der_public_key"}
+_KEM_OPS = {"encapsulate", "decapsulate"}
+_DSA_OPS = {"sign", "sign_mu", "verify", "verify_mu"}
+_LEGACY_FORBIDDEN_CALLS = {"sign", "encrypt", "generate_private_key", "generate", "generate_key", "generate_parameters"}
 # The only environment variables the tests get. API keys and other secrets stay out.
 KEEP_ENV = {
     "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG",
@@ -172,6 +178,423 @@ def check_safe(before: str, after: str) -> Check:
     return Check(name, True, "Only the original imports, the cryptography package and basic helpers.")
 
 
+class _PqcUsageAnalyzer:
+    """AST-only tracker for approved PQC key creation, loaded keys, and crypto operations.
+
+    Decision on loaded keys (serialization.load_{pem,der}_{private,public}_key):
+    An AST check cannot inspect the algorithm inside an external PEM/DER blob at runtime.
+    Rejecting opaque loaded keys would break legitimate keyring-backed code (such as
+    PaymentSigner and CardVault) and single-role decapsulators/signers. Instead, we treat
+    a key returned by cryptography's serialization loaders outside _legacy_* as valid when
+    an approved operation (encapsulate/decapsulate or sign/verify) is actually called on
+    that loaded key (or its public_key()) outside _legacy_*, provided no classical crypto
+    or unapproved PQC size remains outside _legacy_*. Runtime tests and the reviewer verify
+    the stored keys themselves.
+    """
+
+    def __init__(self, tree: ast.AST):
+        self.tree = tree
+        self.asymmetric_aliases: set[str] = set()
+        self.primitives_aliases: set[str] = set()
+        self.serialization_aliases: set[str] = set()
+        self.pqc_modules: set[str] = set()
+        self.pqc_classes: dict[str, str] = {}
+        self.loader_names: set[str] = set()
+        self.referenced_algs: set[str] = set()
+        self.constructed_algs: set[str] = set()
+        self.annotated_algs: set[str] = set()
+        self.has_loaded_key = False
+        self.kem_ops: set[str] = set()
+        self.dsa_ops: set[str] = set()
+        # (scope_key, target_name) -> (alg, lineno) for created PQC keys assigned to a name/attr.
+        self.assigned_keys: dict[tuple[str, str], tuple[str, int]] = {}
+        self.used_assigned_keys: set[tuple[str, str]] = set()
+        self.discarded_keys: list[tuple[str, int]] = []
+        self.func_returns: dict[str, str] = {}
+        self._collect_imports()
+
+    def _collect_imports(self) -> None:
+        asymmetric = "cryptography.hazmat.primitives.asymmetric"
+        serialization = "cryptography.hazmat.primitives.serialization"
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for item in node.names:
+                    local = item.asname or item.name
+                    if mod == "cryptography.hazmat" and item.name == "primitives":
+                        self.primitives_aliases.add(local)
+                    elif mod == "cryptography.hazmat.primitives":
+                        if item.name == "asymmetric":
+                            self.asymmetric_aliases.add(local)
+                        elif item.name == "serialization":
+                            self.serialization_aliases.add(local)
+                    elif mod == asymmetric and item.name in ("mlkem", "mldsa"):
+                        self.pqc_modules.add(local)
+                    elif mod in (f"{asymmetric}.mlkem", f"{asymmetric}.mldsa") and item.name in _PQC_CLASS_TO_ALG:
+                        self.pqc_classes[local] = item.name
+                    elif mod == serialization and item.name in _KEY_LOADERS:
+                        self.loader_names.add(local)
+            elif isinstance(node, ast.Import):
+                for item in node.names:
+                    if item.name == "cryptography.hazmat.primitives" and item.asname:
+                        self.primitives_aliases.add(item.asname)
+                    elif item.name == asymmetric and item.asname:
+                        self.asymmetric_aliases.add(item.asname)
+                    elif item.name == serialization and item.asname:
+                        self.serialization_aliases.add(item.asname)
+                    elif item.name in (f"{asymmetric}.mlkem", f"{asymmetric}.mldsa") and item.asname:
+                        self.pqc_modules.add(item.asname)
+
+    def _dotted_parts(self, node: ast.AST) -> list[str] | None:
+        parts: list[str] = []
+        cur = node
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            parts.reverse()
+            return parts
+        return None
+
+    def _resolve_pqc_class(self, node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return self.pqc_classes.get(node.id)
+        parts = self._dotted_parts(node)
+        if not parts:
+            return None
+        cls = parts[-1]
+        if cls not in _PQC_CLASS_TO_ALG:
+            return None
+        prefix = parts[:-1]
+        if len(prefix) == 1 and prefix[0] in self.pqc_modules:
+            return cls
+        if len(prefix) == 2 and prefix[0] in self.asymmetric_aliases and prefix[1] in ("mlkem", "mldsa"):
+            return cls
+        if len(prefix) == 3 and prefix[0] in self.primitives_aliases and prefix[1:] in (["asymmetric", "mlkem"], ["asymmetric", "mldsa"]):
+            return cls
+        if prefix in (["cryptography", "hazmat", "primitives", "asymmetric", "mlkem"], ["cryptography", "hazmat", "primitives", "asymmetric", "mldsa"]):
+            return cls
+        return None
+
+    def _is_key_loader(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.loader_names
+        parts = self._dotted_parts(node)
+        if not parts or parts[-1] not in _KEY_LOADERS:
+            return False
+        prefix = parts[:-1]
+        return (
+            (len(prefix) == 1 and prefix[0] in self.serialization_aliases)
+            or (len(prefix) == 2 and prefix[0] in self.primitives_aliases and prefix[1] == "serialization")
+            or prefix == ["cryptography", "hazmat", "primitives", "serialization"]
+        )
+
+    def _annotation_algs(self, node: ast.AST | None) -> set[str]:
+        if node is None:
+            return set()
+        found: set[str] = set()
+        for sub in ast.walk(node):
+            cls = self._resolve_pqc_class(sub)
+            if cls:
+                found.add(_PQC_CLASS_TO_ALG[cls])
+        return found
+
+    def _expr_kind(
+        self,
+        node: ast.AST,
+        env: dict[str, str],
+        class_attrs: dict[str, str],
+        self_names: set[str],
+    ) -> str | None:
+        if isinstance(node, ast.Name):
+            return env.get(node.id)
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in self_names:
+                return class_attrs.get(node.attr)
+            return None
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _PQC_KEY_BUILDERS:
+                cls = self._resolve_pqc_class(node.func.value)
+                if cls:
+                    return _PQC_CLASS_TO_ALG[cls]
+            if self._is_key_loader(node.func):
+                return "loaded"
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "public_key":
+                return self._expr_kind(node.func.value, env, class_attrs, self_names)
+            if isinstance(node.func, ast.Name) and node.func.id in self.func_returns:
+                return self.func_returns[node.func.id]
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in self_names
+                and f"self.{node.func.attr}" in self.func_returns
+            ):
+                return self.func_returns[f"self.{node.func.attr}"]
+        return None
+
+    def _target_names(self, target: ast.AST, self_names: set[str]) -> list[tuple[str, str]]:
+        if isinstance(target, ast.Name):
+            return [("var", target.id)]
+        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id in self_names:
+            return [("attr", target.attr)]
+        return []
+
+    def _is_staticmethod(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        return any(isinstance(d, ast.Name) and d.id == "staticmethod" for d in fn.decorator_list)
+
+    def _fn_env(
+        self,
+        fn: ast.FunctionDef | ast.AsyncFunctionDef,
+        outer_env: dict[str, str],
+        in_class: bool,
+    ) -> tuple[dict[str, str], set[str]]:
+        env = dict(outer_env)
+        args = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]
+        if fn.args.vararg:
+            args.append(fn.args.vararg)
+        if fn.args.kwarg:
+            args.append(fn.args.kwarg)
+        self_names: set[str] = set()
+        skip_first = in_class and not self._is_staticmethod(fn)
+        for idx, arg in enumerate(args):
+            ann_algs = self._annotation_algs(arg.annotation)
+            self.annotated_algs |= ann_algs
+            if idx == 0 and skip_first:
+                self_names.add(arg.arg)
+                if len(ann_algs) == 1:
+                    env[arg.arg] = next(iter(ann_algs))
+                continue
+            env[arg.arg] = next(iter(ann_algs)) if len(ann_algs) == 1 else "param"
+        return env, self_names
+
+    def _bind_targets(
+        self,
+        targets: list[ast.AST],
+        kind: str,
+        env: dict[str, str],
+        attrs: dict[str, str],
+        self_names: set[str],
+    ) -> None:
+        for target in targets:
+            for ttype, name in self._target_names(target, self_names):
+                if ttype == "attr":
+                    attrs[name] = kind
+                elif ttype == "var":
+                    env[name] = kind
+
+    def _collect_class_attrs(self, cls_node: ast.ClassDef, module_env: dict[str, str]) -> dict[str, str]:
+        attrs: dict[str, str] = {}
+        for item in cls_node.body:
+            if isinstance(item, ast.Assign):
+                kind = self._expr_kind(item.value, module_env, attrs, set())
+                if kind:
+                    self._bind_targets(item.targets, kind, attrs, attrs, set())
+                continue
+            if isinstance(item, ast.AnnAssign) and item.value is not None:
+                kind = self._expr_kind(item.value, module_env, attrs, set())
+                if kind:
+                    self._bind_targets([item.target], kind, attrs, attrs, set())
+                continue
+            if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) or codeview.is_legacy(item.name):
+                continue
+            env, self_names = self._fn_env(item, module_env, in_class=True)
+            for node in ast.walk(item):
+                if isinstance(node, ast.Assign):
+                    kind = self._expr_kind(node.value, env, attrs, self_names)
+                    if kind:
+                        self._bind_targets(node.targets, kind, env, attrs, self_names)
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    kind = self._expr_kind(node.value, env, attrs, self_names)
+                    if kind:
+                        self._bind_targets([node.target], kind, env, attrs, self_names)
+        return attrs
+
+    def _collect_func_returns(self, stmts: list[ast.stmt], env: dict[str, str], class_attrs: dict[str, str], self_names: set[str], prefix: str = "") -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and not codeview.is_legacy(stmt.name):
+                fn_env, fn_self = self._fn_env(stmt, env, in_class=bool(prefix))
+                local_env = dict(fn_env)
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Assign):
+                        k = self._expr_kind(node.value, local_env, class_attrs, fn_self)
+                        if k:
+                            self._bind_targets(node.targets, k, local_env, {}, fn_self)
+                    elif isinstance(node, ast.Return) and node.value is not None:
+                        k = self._expr_kind(node.value, local_env, class_attrs, fn_self)
+                        if k and k != "param":
+                            self.func_returns[prefix + stmt.name] = k
+
+    def analyze(self) -> None:
+        for node in ast.walk(self.tree):
+            cls = self._resolve_pqc_class(node)
+            if cls:
+                self.referenced_algs.add(_PQC_CLASS_TO_ALG[cls])
+
+        module_env: dict[str, str] = {}
+        # Two passes on module functions so helpers calling helpers resolve return kinds.
+        for _ in range(2):
+            self._collect_func_returns(self.tree.body, module_env, {}, set())
+        self._walk_stmts(self.tree.body, scope=[], env=module_env, class_attrs={}, self_names=set(), scope_id="module")
+
+    def _walk_stmts(
+        self,
+        stmts: list[ast.stmt],
+        scope: list[str],
+        env: dict[str, str],
+        class_attrs: dict[str, str],
+        self_names: set[str],
+        scope_id: str,
+        in_class_body: bool = False,
+    ) -> None:
+        for stmt in stmts:
+            self._visit_node(stmt, scope, env, class_attrs, self_names, scope_id, in_class_body)
+
+    def _record_assigned_key(self, target: ast.AST, value: ast.AST, kind: str | None, env: dict[str, str], class_attrs: dict[str, str], self_names: set[str], scope: list[str], scope_id: str, in_class_body: bool = False) -> None:
+        is_direct_pqc = (
+            isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Attribute)
+            and value.func.attr in _PQC_KEY_BUILDERS
+            and self._resolve_pqc_class(value.func.value) is not None
+        )
+        targets = self._target_names(target, self_names)
+        if not targets:
+            return
+        for ttype, name in targets:
+            if ttype == "var":
+                if name == "_" and is_direct_pqc:
+                    self.discarded_keys.append((kind or "", value.lineno))
+                elif kind:
+                    if in_class_body:
+                        class_attrs[name] = kind
+                        if is_direct_pqc:
+                            self.assigned_keys[(scope_id, f"self.{name}")] = (kind, value.lineno)
+                    else:
+                        env[name] = kind
+                        if is_direct_pqc:
+                            self.assigned_keys[(scope_id, name)] = (kind, value.lineno)
+            elif ttype == "attr" and kind:
+                class_attrs[name] = kind
+                if is_direct_pqc:
+                    class_scope = ".".join(scope[:-1]) if scope else scope_id
+                    self.assigned_keys[(class_scope, f"self.{name}")] = (kind, value.lineno)
+
+    def _visit_node(
+        self,
+        node: ast.AST,
+        scope: list[str],
+        env: dict[str, str],
+        class_attrs: dict[str, str],
+        self_names: set[str],
+        scope_id: str,
+        in_class_body: bool = False,
+    ) -> None:
+        if isinstance(node, ast.ClassDef):
+            next_scope = [*scope, node.name]
+            if codeview.is_legacy(".".join(next_scope)):
+                return
+            attrs = self._collect_class_attrs(node, env)
+            self._collect_func_returns(node.body, env, attrs, {"self", "cls"}, prefix="self.")
+            self._walk_stmts(node.body, next_scope, env, attrs, {"self", "cls"}, ".".join(next_scope), in_class_body=True)
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_scope = [*scope, node.name]
+            if codeview.is_legacy(".".join(next_scope)):
+                return
+            fn_env, fn_self = self._fn_env(node, env, in_class=bool(scope) and bool(self_names))
+            self._walk_stmts(node.body, next_scope, fn_env, class_attrs, fn_self, ".".join(next_scope))
+            return
+
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            call = node.value
+            if isinstance(call.func, ast.Attribute) and call.func.attr in _PQC_KEY_BUILDERS:
+                cls = self._resolve_pqc_class(call.func.value)
+                if cls:
+                    self.discarded_keys.append((_PQC_CLASS_TO_ALG[cls], call.lineno))
+
+        if isinstance(node, ast.Assign):
+            self._visit_expr(node.value, scope, env, class_attrs, self_names, scope_id)
+            kind = self._expr_kind(node.value, env, class_attrs, self_names)
+            for target in node.targets:
+                self._record_assigned_key(target, node.value, kind, env, class_attrs, self_names, scope, scope_id, in_class_body)
+            return
+
+        if isinstance(node, ast.AnnAssign):
+            self.annotated_algs |= self._annotation_algs(node.annotation)
+            if node.value is not None:
+                self._visit_expr(node.value, scope, env, class_attrs, self_names, scope_id)
+                kind = self._expr_kind(node.value, env, class_attrs, self_names)
+                self._record_assigned_key(node.target, node.value, kind, env, class_attrs, self_names, scope, scope_id, in_class_body)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.expr):
+                self._visit_expr(child, scope, env, class_attrs, self_names, scope_id)
+            elif isinstance(child, ast.stmt):
+                self._visit_node(child, scope, env, class_attrs, self_names, scope_id, in_class_body)
+
+    def _visit_expr(
+        self,
+        expr: ast.expr,
+        scope: list[str],
+        env: dict[str, str],
+        class_attrs: dict[str, str],
+        self_names: set[str],
+        scope_id: str,
+    ) -> None:
+        if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
+            key = (scope_id, expr.id)
+            if key in self.assigned_keys:
+                self.used_assigned_keys.add(key)
+        elif isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
+            if isinstance(expr.value, ast.Name) and expr.value.id in self_names and scope:
+                class_key = (".".join(scope[:-1]), f"self.{expr.attr}")
+                if class_key in self.assigned_keys:
+                    self.used_assigned_keys.add(class_key)
+        elif isinstance(expr, ast.NamedExpr):
+            self._visit_expr(expr.value, scope, env, class_attrs, self_names, scope_id)
+            kind = self._expr_kind(expr.value, env, class_attrs, self_names)
+            self._record_assigned_key(expr.target, expr.value, kind, env, class_attrs, self_names, scope, scope_id)
+            return
+        elif isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in _PQC_KEY_BUILDERS:
+                cls = self._resolve_pqc_class(expr.func.value)
+                if cls:
+                    self.constructed_algs.add(_PQC_CLASS_TO_ALG[cls])
+            if self._is_key_loader(expr.func):
+                self.has_loaded_key = True
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in (_KEM_OPS | _DSA_OPS):
+                kind = self._expr_kind(expr.func.value, env, class_attrs, self_names)
+                if kind:
+                    if expr.func.attr in _KEM_OPS:
+                        self.kem_ops.add(kind)
+                    else:
+                        self.dsa_ops.add(kind)
+        elif isinstance(expr, ast.Lambda):
+            lam_env = {**env, **{a.arg: "param" for a in expr.args.args}}
+            self._visit_expr(expr.body, scope, lam_env, class_attrs, self_names, scope_id)
+            return
+
+        for child in ast.iter_child_nodes(expr):
+            if isinstance(child, ast.expr):
+                self._visit_expr(child, scope, env, class_attrs, self_names, scope_id)
+
+    def has_valid_op(self, ops: set[str], wanted: str) -> bool:
+        if wanted in ops or "loaded" in ops:
+            return True
+        if "param" in ops and (wanted in self.constructed_algs or wanted in self.annotated_algs or self.has_loaded_key):
+            return True
+        return False
+
+    def unused_keys_for(self, wanted: str) -> list[int]:
+        lines = [line for alg, line in self.discarded_keys if alg == wanted]
+        for key, (alg, line) in self.assigned_keys.items():
+            if alg == wanted and key not in self.used_assigned_keys:
+                lines.append(line)
+        return sorted(lines)
+
+
 def check_replacement(project: Project, site: Site, after: str) -> Check:
     """New data must use the approved algorithms. RSA and ECC may only read old records."""
     name = "RSA and ECC no longer protect new data"
@@ -188,38 +611,35 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
                 if not isinstance(call, ast.Call):
                     continue
                 called = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
-                if called in {"sign", "encrypt", "generate_private_key", "generate", "generate_key", "generate_parameters"}:
+                if called in _LEGACY_FORBIDDEN_CALLS:
                     problems.append(
                         f"{node.name} calls {called}() on line {call.lineno}, "
                         "but legacy code may only decrypt or verify"
                     )
 
-    # Look at real attribute and name nodes, so mentioning ML-KEM in a comment doesn't count.
-    names = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-    names |= {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    analyzer = _PqcUsageAnalyzer(tree)
+    analyzer.analyze()
     needed = []
     if site.harvestable:
         wanted = project.policy.encryption
         other = "ML-KEM-1024" if wanted == "ML-KEM-768" else "ML-KEM-768"
         needed.append(wanted)
-        if any(cls in names for cls in PQC_CLASSES[other]):
+        if other in analyzer.referenced_algs:
             problems.append(f"uses {other} instead of {wanted}")
-        has_kem_key = any(cls in names for cls in PQC_CLASSES[wanted])
-        has_kem_op = any(op in names for op in ("encapsulate", "decapsulate"))
-        if not (has_kem_op or (has_kem_key and "generate" in names)):
-            problems.append("never calls encapsulate or decapsulate")
-        if not (has_kem_key or has_kem_op):
-            problems.append(f"does not generate or load a {wanted} key")
+        for line in analyzer.unused_keys_for(wanted):
+            problems.append(f"creates a {wanted} key on line {line} that is never used")
+        if not analyzer.has_valid_op(analyzer.kem_ops, wanted):
+            problems.append(f"never calls encapsulate or decapsulate on a {wanted} key")
     if codeview.SIGNS in site.roles:
         wanted_sig = project.policy.signatures
         other_sig = "ML-DSA-87" if wanted_sig == "ML-DSA-65" else "ML-DSA-65"
         needed.append(wanted_sig)
-        if any(cls in names for cls in PQC_CLASSES[other_sig]):
+        if other_sig in analyzer.referenced_algs:
             problems.append(f"uses {other_sig} instead of {wanted_sig}")
-        has_dsa_key = any(cls in names for cls in PQC_CLASSES[wanted_sig])
-        has_dsa_op = any(op in names for op in ("sign", "verify"))
-        if not (has_dsa_key or ("mldsa" in names and has_dsa_op)):
-            problems.append(f"does not use a {wanted_sig} key")
+        for line in analyzer.unused_keys_for(wanted_sig):
+            problems.append(f"creates a {wanted_sig} key on line {line} that is never used")
+        if not analyzer.has_valid_op(analyzer.dsa_ops, wanted_sig):
+            problems.append(f"never calls sign or verify with a {wanted_sig} key")
     if problems:
         return Check(name, False, "; ".join(problems))
     kept = sorted({use.family for use in uses})

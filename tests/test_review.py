@@ -264,3 +264,34 @@ def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypat
     reviews.log_path.write_text("not-json\n", encoding="utf-8")
     entries, intact = reviews.history()
     assert entries == [] and intact is False
+
+
+def _concurrent_save_worker(root_str: str, worker_id: int, count: int) -> None:
+    from pqshift import config as cfg, drafter as dr, review as rev_mod
+    from pqshift.scanner import Site
+
+    project = cfg.load(Path(root_str))
+    reviews = rev_mod.Reviews(project)
+    site = Site(f"app/f{worker_id}.py", [], ["RSA"], ["encryption"])
+    draft = dr.Draft("x = 1\n", "ok", [], [], [], 1, "test")
+    for _ in range(count):
+        reviews.save(site, "x = 0\n", draft)
+
+
+def test_concurrent_processes_keep_log_chain_intact(tmp_path):
+    import multiprocessing
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "pqshift.toml").write_text('[project]\nsource = ["app"]\n', encoding="utf-8")
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_concurrent_save_worker, args=(str(tmp_path), idx, 15)) for idx in range(4)]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+
+    reviews = review.Reviews(config.load(tmp_path))
+    entries, intact = reviews.history()
+    assert len(entries) == 60
+    assert intact is True

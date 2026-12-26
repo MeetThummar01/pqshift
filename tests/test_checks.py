@@ -98,6 +98,281 @@ def test_check_safe_blocks_indirect_aliasing_and_check_replacement_handles_type_
     assert not checks.check_replacement(project, SITE, dh_legacy).passed
 
 
+def test_fake_signing_draft_with_unused_mldsa_key_is_rejected(project):
+    fake_signing = '''\
+import hmac, hashlib
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
+class PaymentSigner:
+    def __init__(self, keyring):
+        self._k = mldsa.MLDSA65PrivateKey.generate()
+        self._secret = b"x" * 32
+    def sign(self, instruction):
+        return {"signature": hmac.new(self._secret, repr(instruction).encode(), hashlib.sha256).hexdigest()}
+    def verify(self, signed):
+        return True
+'''
+    sig_site = Site("bank/payments.py", [], ["ECC"], ["signature"])
+    result = checks.check_replacement(project, sig_site, fake_signing)
+    assert not result.passed
+    assert "never used" in result.detail
+    assert "never calls sign or verify" in result.detail
+
+
+def test_fake_encryption_draft_with_unused_mlkem_key_is_rejected(project):
+    fake_encryption = '''\
+import os
+from cryptography.hazmat.primitives.asymmetric import mlkem
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+class CardVault:
+    def __init__(self, keyring):
+        self._k = mlkem.MLKEM768PrivateKey.generate()
+        self._aes_key = b"x" * 32
+    def store(self, card_number):
+        nonce = os.urandom(12)
+        return {"nonce": nonce, "ciphertext": AESGCM(self._aes_key).encrypt(nonce, card_number.encode(), None)}
+    def reveal(self, record):
+        return AESGCM(self._aes_key).decrypt(record["nonce"], record["ciphertext"], None).decode()
+'''
+    enc_site = Site("bank/card_vault.py", [], ["RSA"], ["encryption"])
+    result = checks.check_replacement(project, enc_site, fake_encryption)
+    assert not result.passed
+    assert "never used" in result.detail
+    assert "never calls encapsulate or decapsulate" in result.detail
+
+
+def test_sneaky_non_key_calls_and_legacy_only_pqc_are_rejected(project):
+    sig_site = Site("bank/payments.py", [], ["ECC"], ["signature"])
+    enc_site = Site("bank/card_vault.py", [], ["RSA"], ["encryption"])
+
+    # Calls self.sign() instead of signing with the generated ML-DSA key.
+    self_call = '''\
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
+class PaymentSigner:
+    def __init__(self):
+        self._k = mldsa.MLDSA65PrivateKey.generate()
+    def sign(self, data):
+        return b"fake"
+    def process(self, data):
+        return self.sign(data)
+'''
+    assert not checks.check_replacement(project, sig_site, self_call).passed
+
+    # Calls .encapsulate() on an unrelated class while the ML-KEM key sits unused.
+    fake_kem_obj = '''\
+from cryptography.hazmat.primitives.asymmetric import mlkem
+
+class Dummy:
+    def encapsulate(self):
+        return b"k", b"c"
+
+def seal():
+    k = mlkem.MLKEM768PrivateKey.generate()
+    return Dummy().encapsulate()
+'''
+    assert not checks.check_replacement(project, enc_site, fake_kem_obj).passed
+
+    # Only uses ML-KEM inside a _legacy_ helper while non-legacy code does nothing PQC.
+    legacy_only_pqc = '''\
+from cryptography.hazmat.primitives.asymmetric import mlkem
+
+def _legacy_open(ct):
+    k = mlkem.MLKEM768PrivateKey.generate()
+    return k.decapsulate(ct)
+
+def seal(data):
+    return data
+'''
+    assert not checks.check_replacement(project, enc_site, legacy_only_pqc).passed
+
+
+def test_realistic_upgraded_payments_and_card_vault_drafts_pass(project):
+    upgraded_payments = '''\
+"""Signs payment instructions with ML-DSA-65 so they can't be altered after approval."""
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa
+
+from bank.encoding import b64, canonical, unb64
+from bank.keyring import Keyring
+
+PURPOSE = "payments"
+ALG = "ML-DSA-65"
+_LEGACY_ALG = "ECDSA-P256-SHA256"
+
+
+def _create_key() -> bytes:
+    return mldsa.MLDSA65PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def _legacy_verify(pem: bytes, signed: dict) -> bool:
+    public_key = serialization.load_pem_private_key(pem, password=None).public_key()
+    public_key.verify(
+        unb64(signed["signature"]),
+        canonical(signed["instruction"]),
+        ec.ECDSA(hashes.SHA256()),
+    )
+    return True
+
+
+class PaymentSigner:
+    def __init__(self, keyring: Keyring):
+        self._keyring = keyring
+
+    def sign(self, instruction: dict) -> dict:
+        """Return the instruction with a signature attached."""
+        kid, pem = self._keyring.active(PURPOSE, ALG, _create_key)
+        private_key = serialization.load_pem_private_key(pem, password=None)
+        signature = private_key.sign(canonical(instruction))
+        return {"alg": ALG, "kid": kid, "instruction": instruction, "signature": b64(signature)}
+
+    def verify(self, signed: dict) -> bool:
+        """True only if the instruction is exactly what was signed."""
+        alg = signed.get("alg")
+        if alg not in (ALG, _LEGACY_ALG):
+            return False
+        try:
+            pem = self._keyring.get(signed["kid"], PURPOSE)
+            if alg == _LEGACY_ALG:
+                return _legacy_verify(pem, signed)
+            public_key = serialization.load_pem_private_key(pem, password=None).public_key()
+            public_key.verify(unb64(signed["signature"]), canonical(signed["instruction"]))
+        except (InvalidSignature, KeyError, ValueError):
+            return False
+        return True
+'''
+    sig_site = Site("bank/payments.py", [], ["ECC"], ["signature"])
+    sig_result = checks.check_replacement(project, sig_site, upgraded_payments)
+    assert sig_result.passed, sig_result.detail
+
+    upgraded_card_vault = '''\
+"""Stores card numbers using ML-KEM-768 key encapsulation and AES-256-GCM."""
+
+import os
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import mlkem, padding
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from bank.encoding import b64, canonical, unb64
+from bank.keyring import Keyring
+
+PURPOSE = "card-vault"
+ALG = "ML-KEM-768+A256GCM"
+_LEGACY_ALG = "RSA-OAEP-2048"
+
+
+def _create_key() -> bytes:
+    key = mlkem.MLKEM768PrivateKey.generate()
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def _derive(shared_secret: bytes) -> bytes:
+    return HKDF(hashes.SHA256(), 32, salt=None, info=b"northgate card-vault v2").derive(shared_secret)
+
+
+def _legacy_oaep() -> padding.OAEP:
+    return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)
+
+
+def _legacy_reveal(private_key, record: dict) -> str:
+    try:
+        card_number = private_key.decrypt(unb64(record["ciphertext"]), _legacy_oaep()).decode()
+    except ValueError as error:
+        raise InvalidTag from error
+    if card_number[-4:] != record["last4"]:
+        raise InvalidTag
+    return card_number
+
+
+class CardVault:
+    def __init__(self, keyring: Keyring):
+        self._keyring = keyring
+
+    def store(self, card_number: str) -> dict:
+        """Encrypt a card number and return the record to save."""
+        kid, pem = self._keyring.active(PURPOSE, ALG, _create_key)
+        public_key = serialization.load_pem_private_key(pem, password=None).public_key()
+        shared_secret, wrapped_key = public_key.encapsulate()
+        nonce = os.urandom(12)
+        last4 = card_number[-4:]
+        aad = canonical({"alg": ALG, "kid": kid, "last4": last4})
+        ciphertext = AESGCM(_derive(shared_secret)).encrypt(nonce, card_number.encode(), aad)
+        return {
+            "alg": ALG,
+            "kid": kid,
+            "last4": last4,
+            "wrapped_key": b64(wrapped_key),
+            "nonce": b64(nonce),
+            "ciphertext": b64(ciphertext),
+        }
+
+    def reveal(self, record: dict) -> str:
+        """Decrypt a saved record. Raises InvalidTag if it was altered."""
+        alg = record.get("alg")
+        if alg not in (ALG, _LEGACY_ALG):
+            raise ValueError(f"unsupported algorithm: {alg}")
+        private_key = serialization.load_pem_private_key(
+            self._keyring.get(record["kid"], PURPOSE), password=None
+        )
+        if alg == _LEGACY_ALG:
+            return _legacy_reveal(private_key, record)
+        try:
+            shared_secret = private_key.decapsulate(unb64(record["wrapped_key"]))
+        except ValueError as error:
+            raise InvalidTag from error
+        aad = canonical({"alg": ALG, "kid": record["kid"], "last4": record["last4"]})
+        card_number = AESGCM(_derive(shared_secret)).decrypt(
+            unb64(record["nonce"]), unb64(record["ciphertext"]), aad
+        ).decode()
+        if card_number[-4:] != record["last4"]:
+            raise InvalidTag
+        return card_number
+'''
+    enc_site = Site("bank/card_vault.py", [], ["RSA"], ["encryption"])
+    enc_result = checks.check_replacement(project, enc_site, upgraded_card_vault)
+    assert enc_result.passed, enc_result.detail
+
+
+def test_legitimate_loaded_and_stored_key_patterns_pass(project):
+    sig_site = Site("bank/sign.py", [], ["RSA"], ["signature"])
+
+    loaded_signer = '''\
+from cryptography.hazmat.primitives import serialization
+
+def sign_payload(pem: bytes, payload: bytes) -> bytes:
+    key = serialization.load_pem_private_key(pem, password=None)
+    return key.sign(payload)
+'''
+    assert checks.check_replacement(project, sig_site, loaded_signer).passed
+
+    stored_attr_signer = '''\
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
+class Signer:
+    def __init__(self):
+        self._key = mldsa.MLDSA65PrivateKey.generate()
+    def sign(self, data: bytes) -> bytes:
+        return self._key.sign(data)
+    def verify(self, sig: bytes, data: bytes) -> None:
+        self._key.public_key().verify(sig, data)
+'''
+    assert checks.check_replacement(project, sig_site, stored_attr_signer).passed
+
+
 def test_check_interface_tracks_annotated_constants():
     before = "ALG: str = 'RSA'\nTIMEOUT: int = 5\n_SECRET: str = 'x'\ndef f(x): return x\n"
 

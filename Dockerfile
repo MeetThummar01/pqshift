@@ -18,7 +18,7 @@ WORKDIR /opt/pqshift/qscan
 COPY pqshift/qscan/package.json pqshift/qscan/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 
-FROM python:3.12-slim-trixie
+FROM python:3.12-slim-trixie AS runtime-base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git tini \
@@ -47,6 +47,9 @@ RUN (getent group "$GID" >/dev/null || groupadd -g "$GID" pqshift) \
     && chown -R "${UID}:${GID}" /data /workspace \
     && chmod 0700 /data/home
 
+RUN printf '#!/bin/sh\nset -eu\nmkdir -p /data/home /data/pqshift /workspace 2>/dev/null || true\nchmod 700 /data/home 2>/dev/null || true\nif [ -d /app/sample_bank ] && [ -d /workspace ] && [ -z "$(ls -A /workspace 2>/dev/null)" ]; then\n  cp -a /app/sample_bank/. /workspace/ 2>/dev/null || true\nfi\nexec "$@"\n' > /usr/local/bin/pqshift-entry \
+    && chmod 755 /usr/local/bin/pqshift-entry
+
 ENV PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \
     HOME="/data/home" \
     XDG_CONFIG_HOME="/data/home/.config" \
@@ -64,9 +67,29 @@ ENV PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \
     PYTHONDONTWRITEBYTECODE="1" \
     PYTHONUNBUFFERED="1"
 
+FROM runtime-base AS test
+ARG UID=1000
+ARG GID=1000
+COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /usr/local/bin/uv
+WORKDIR /app
+COPY LICENSE pyproject.toml uv.lock ./
+COPY pqshift ./pqshift
+COPY tests ./tests
+COPY sample_bank ./sample_bank
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv-test \
+    PQSHIFT_WORKSPACE_ROOT="" \
+    PATH="/opt/venv-test/bin:/usr/local/bin:/usr/bin:/bin"
+RUN uv sync --frozen --no-editable \
+    && chown -R "${UID}:${GID}" /app
+USER ${UID}:${GID}
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/pqshift-entry"]
+CMD ["/opt/venv-test/bin/pytest", "-o", "cache_dir=/tmp/.pytest_cache", "-q", "tests", "sample_bank"]
+
+FROM runtime-base AS runtime
+ARG UID=1000
+ARG GID=1000
 USER ${UID}:${GID}
 WORKDIR /workspace
 EXPOSE 8420
-
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/pqshift-entry"]
 CMD ["/opt/venv/bin/pqshift", "web", "--host", "0.0.0.0", "--port", "8420", "--no-browser"]
