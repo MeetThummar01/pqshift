@@ -1,0 +1,316 @@
+"""Drafts and statically checks standalone migration scripts for stored legacy records.
+
+pqshift never reads or writes real stored records and never runs a migration
+script against user data. It only drafts, checks, stores for review, and writes
+the approved script under <state>/migrations/.
+"""
+
+import ast
+import re
+from collections.abc import Callable
+from pathlib import Path
+
+from pqshift import checks, drafter
+from pqshift.ai import AIError, Ask, Question
+from pqshift.checks import Check
+from pqshift.config import Project
+from pqshift.scanner import Site, _walk
+
+SCRIPT_IMPORTS = checks.SAFE_IMPORTS | {"argparse", "pathlib", "sys", "os", "tempfile", "cryptography"}
+FORBIDDEN_WRITE_ATTRS = {"write_text", "write_bytes", "unlink", "rmdir", "rename", "replace"}
+REQUIRED_COUNTS = ("migrated", "skipped", "tampered")
+
+MIGRATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string", "description": "Complete standalone Python migration script."},
+        "summary": {"type": "string", "description": "Two or three plain sentences explaining what the script migrates and verifies."},
+        "look_closely_at": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Lines or assumptions the reviewer should check before approving.",
+        },
+        "before_release": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Operational steps for running dry-run first and backing up records.",
+        },
+    },
+    "required": ["code", "summary", "look_closely_at", "before_release"],
+    "additionalProperties": False,
+}
+
+MIGRATE_SYSTEM = """\
+You write a standalone Python migration script to re-encrypt or re-sign stored legacy records using an already-upgraded module.
+You return only text and have no access to stored data.
+
+Requirements for the script:
+- Default to a dry run (`--apply` is required to write anything).
+- Accept `--input` (read-only) and `--output` (a new file path, required when `--apply` is set). Refuse if `--output` resolves to `--input`.
+- Never modify the input file. Write the output atomically via a temporary file in `--output`'s folder and `os.replace`.
+- Verify before writing anything that every migrated record decrypts/verifies back to the exact original plaintext.
+- Refuse to migrate any record that fails authentication (e.g. `InvalidTag`, `ValueError`, `KeyError`) and count it under `tampered`.
+- Skip records already using the new algorithm or belonging to other modules (`skipped`).
+- Report counts of `migrated`, `skipped`, and `tampered`.
+- Import only standard helpers (`argparse`, `json`, `os`, `pathlib`, `sys`, `tempfile`, `cryptography`) and the project's own Python modules.
+- Never use `subprocess`, network calls, `eval`, `exec`, `write_text`, or `write_bytes`.
+"""
+
+
+def script_relpath(source_path: str) -> str:
+    """Return the relative path inside state_dir for a migration script."""
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", source_path.removesuffix(".py")).strip("_") or "script"
+    return f"migrations/migrate_{clean}.py"
+
+
+def _local_modules(project: Project, source_path: str) -> set[str]:
+    """Top-level Python module/package names inside the project's configured source folders."""
+    modules = {source_path.split("/")[0].removesuffix(".py")}
+    for folder in project.source:
+        prefix = folder.strip("./")
+        if prefix:
+            modules.add(prefix.split("/")[0])
+    for rel, _ in _walk(project.root, project.source):
+        if rel.endswith(".py"):
+            modules.add(rel.split("/")[0].removesuffix(".py"))
+    return {m for m in modules if m}
+
+
+def _literal_write_mode(call: ast.Call) -> bool:
+    mode_node = call.args[1] if len(call.args) >= 2 else None
+    if mode_node is None:
+        for kw in call.keywords:
+            if kw.arg == "mode":
+                mode_node = kw.value
+                break
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return any(ch in mode_node.value for ch in ("w", "a", "x", "+"))
+    return mode_node is not None  # non-literal mode is unsafe
+
+
+def check_script_safe(project: Project, source_path: str, code: str) -> Check:
+    """Verify via AST that the migration script has no unsafe imports, calls, or stray writes."""
+    name = "Migration script uses only safe imports and atomic output write"
+    tree = ast.parse(code)
+    allowed = SCRIPT_IMPORTS | _local_modules(project, source_path)
+    problems: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for item in node.names:
+                top = item.name.split(".")[0]
+                if top not in allowed:
+                    problems.append(f"imports disallowed module {item.name} on line {node.lineno}")
+                if item.name == "os" and item.asname:
+                    problems.append(f"aliases os on line {node.lineno}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                problems.append(f"uses relative import on line {node.lineno}")
+                continue
+            mod = node.module or ""
+            top = mod.split(".")[0]
+            if top not in allowed:
+                problems.append(f"imports disallowed module {mod} on line {node.lineno}")
+            if mod == "os":
+                for item in node.names:
+                    if item.name not in ("replace", "urandom"):
+                        problems.append(f"imports os.{item.name} on line {node.lineno}")
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id == "os":
+            problems.append(f"aliases os on line {node.lineno}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                if node.func.id in checks.BANNED_CALLS - {"open"}:
+                    problems.append(f"calls {node.func.id}() on line {node.lineno}")
+                elif node.func.id == "open" and _literal_write_mode(node):
+                    target_arg = node.args[0] if node.args else None
+                    if isinstance(target_arg, ast.Constant):
+                        problems.append(f"opens hardcoded literal path for writing on line {node.lineno}")
+            elif isinstance(node.func, ast.Attribute):
+                attr = node.func.attr
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+                    if attr not in ("replace", "urandom"):
+                        problems.append(f"calls os.{attr}() on line {node.lineno}")
+                elif attr in FORBIDDEN_WRITE_ATTRS:
+                    if not (attr == "replace" and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"):
+                        if not (attr == "replace" and len(node.args) == 2 and all(isinstance(a, ast.Constant) for a in node.args)):
+                            problems.append(f"calls .{attr}() on line {node.lineno}")
+                elif attr == "open" and _literal_write_mode(node):
+                    problems.append(f"opens file via .open() in write mode on line {node.lineno}")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in checks.BANNED_CALLS - {"open"}:
+                problems.append(f"references {node.id} on line {node.lineno}")
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            problems.append(f"uses {node.attr} on line {node.lineno}")
+
+    if problems:
+        return Check(name, False, "; ".join(problems))
+    return Check(name, True, "Only allowed imports, safe calls, and atomic output replacement.")
+
+
+def check_script_contract(code: str) -> Check:
+    """Verify via AST that dry-run default, atomic write, round-trip check, auth handling, and counts exist."""
+    name = "Migration script meets dry-run, verification, and tamper-handling rules"
+    tree = ast.parse(code)
+    problems: list[str] = []
+
+    strings = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+
+    has_apply_flag = "--apply" in strings
+    has_store_true = "store_true" in strings
+    if not (has_apply_flag and has_store_true):
+        problems.append("missing --apply store_true flag (dry run must be the default)")
+
+    has_os_replace = any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "os"
+        and node.func.attr == "replace"
+        for node in ast.walk(tree)
+    )
+    if not has_os_replace:
+        problems.append("missing atomic os.replace() write")
+
+    for count_key in REQUIRED_COUNTS:
+        if count_key not in strings and count_key not in names:
+            problems.append(f"does not track or report '{count_key}' count")
+
+    has_try = any(isinstance(node, ast.Try) for node in ast.walk(tree))
+    if not (has_try and ("InvalidTag" in names or "InvalidSignature" in names or "Exception" in names)):
+        problems.append("missing authentication failure handling for tampered records")
+
+    # Round-trip verification: must compare a decrypt/open/verify call against the original plaintext before writing
+    read_ops = {"reveal", "open", "decrypt", "decapsulate", "verify"}
+
+    def _has_read_call(expr: ast.AST) -> bool:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call):
+                cname = sub.func.attr if isinstance(sub.func, ast.Attribute) else sub.func.id if isinstance(sub.func, ast.Name) else ""
+                if cname in read_ops:
+                    return True
+        return False
+
+    has_round_trip = any(
+        isinstance(node, ast.Compare)
+        and any(isinstance(op, (ast.NotEq, ast.Eq)) for op in node.ops)
+        and (_has_read_call(node.left) or any(_has_read_call(c) for c in node.comparators))
+        for node in ast.walk(tree)
+    )
+    if not has_round_trip:
+        problems.append("missing round-trip plaintext comparison before writing")
+
+    # Never call _legacy_ helpers directly to create new records
+    legacy_writes = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and (
+            (isinstance(node.func, ast.Attribute) and node.func.attr.startswith("_legacy_"))
+            or (isinstance(node.func, ast.Name) and node.func.id.startswith("_legacy_"))
+        )
+    ]
+    if legacy_writes:
+        problems.append(f"calls _legacy_ helper directly on line {legacy_writes[0]}")
+
+    if problems:
+        return Check(name, False, "; ".join(problems))
+    return Check(name, True, "Dry-run default, atomic output write, round-trip check, and tamper refusal present.")
+
+
+def run_checks(project: Project, source_path: str, code: str) -> list[Check]:
+    """Run static checks on a migration script without executing it."""
+    steps = [
+        lambda: checks._valid_python(code),
+        lambda: check_script_safe(project, source_path, code),
+        lambda: check_script_contract(code),
+    ]
+    results: list[Check] = []
+    for step in steps:
+        results.append(step())
+        if results[-1].passed is False:
+            break
+    return results
+
+
+def build_prompt(project: Project, site: Site, source: str, notes: list[str]) -> str:
+    """Build a prompt using only Python source code (never stored data fixtures)."""
+    asset = project.asset(site.path)
+    related = "\n\n".join(
+        f'<file path="{path}">\n{text}\n</file>' for path, text in drafter._related(project, site.path, source)
+    )
+    prompt = f"""\
+Write a standalone Python migration script for `{site.path}`.
+
+Asset: {asset.data} (stored = {asset.stored}).
+Current roles: {", ".join(site.roles)}.
+Legacy algorithms still in file: {", ".join(site.algorithms)}.
+
+<file path="{site.path}">
+{source}
+</file>
+
+Related Python modules in this project, for reference only:
+{related or "None."}
+"""
+    for note in notes:
+        prompt += f"\n{note}\n"
+    return prompt
+
+
+def draft_migration(
+    project: Project,
+    site: Site,
+    source: str,
+    ask: Ask,
+    source_name: str,
+    rejected_because: str = "",
+    progress: Callable[[str], None] = lambda message: None,
+    model: str = "",
+) -> drafter.Draft:
+    """Have AI write a standalone migration script and check it statically."""
+    first_notes = [f"A reviewer rejected the last script: {rejected_because}"] if rejected_because else []
+    notes, failures = list(first_notes), []
+    for attempt in range(1, drafter.MAX_ATTEMPTS + 1):
+        progress(f"Writing migration script {attempt} of up to {drafter.MAX_ATTEMPTS}")
+        question = Question(
+            MIGRATE_SYSTEM,
+            build_prompt(project, site, source.removeprefix("\ufeff"), notes),
+            MIGRATE_SCHEMA,
+            model=model,
+            effort="high",
+            tier="strong",
+        )
+        try:
+            reply = drafter._validate(ask(question))
+        except AIError as error:
+            raise drafter.DraftError(str(error)) from error
+        code = reply["code"].replace("\r\n", "\n").rstrip() + "\n"
+        progress(f"Checking migration script {attempt}")
+        results = run_checks(project, site.path, code)
+        draft = drafter.Draft(
+            code,
+            reply["summary"],
+            reply["look_closely_at"],
+            reply["before_release"],
+            results,
+            attempt,
+            source_name,
+            failures,
+            (),
+        )
+        if draft.passed:
+            break
+        failed = results[-1]
+        failures.append(f"{failed.name}: {failed.detail}")
+        notes = [
+            *first_notes,
+            f'Your previous migration script failed a check.\n<file path="previous script">\n{code}</file>\n'
+            f"Failed check: {failed.name}\n{failed.detail}\nFix the cause and return the whole script again.",
+        ]
+    return draft
