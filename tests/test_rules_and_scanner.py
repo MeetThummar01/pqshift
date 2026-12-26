@@ -70,3 +70,26 @@ def test_rescan_cleans_stale_done_and_connection_sites(tmp_path):
     scanner.rescan(project, report, "go.mod")
     assert not any(s.path == "go.mod" for s in report.sites)
     assert any(f.file == "go.mod" and f.rule == "runtime-go" for f in report.done)
+
+
+def test_scanner_preserves_glob_strings_and_ignores_inline_pqc_comments(tmp_path):
+    (tmp_path / "glob_and_rsa.js").write_text(
+        'const a = "src/**/*.js";\n'
+        'const b = require("crypto");\n'
+        'const c = "test/**/*.js";\n'
+        'import { ed25519 } from "@noble/curves/ed25519"; // migrate to ML-KEM-768 later\n'
+    )
+    read = scanner._read(tmp_path, "glob_and_rsa.js", 500)
+    assert read.pqc is None
+    assert any(f.rule == "pqshift-noble-curves" for f in read.extra)
+
+    (tmp_path / "doc.py").write_text('"""Mention ML-KEM-768 in docstring only."""\nfrom Crypto.PublicKey import RSA\n')
+    py_read = scanner._read(tmp_path, "doc.py", 200)
+    assert py_read.pqc is None
+    assert any(f.rule == "pqshift-pycryptodome" for f in py_read.extra)
+
+
+def test_codeview_annassign_and_rust_impl_legacy():
+    src = "LEGACY_KEY: bytes = b'123'\n"
+    assert codeview.scope_at(src, 1) == "LEGACY_KEY"
+    assert codeview.in_legacy(["impl LegacySigner {", "    fn verify(&self) {}", "}"], 2)

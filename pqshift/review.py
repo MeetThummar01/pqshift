@@ -66,7 +66,7 @@ class Reviews:
         if before.startswith("\ufeff") and not code.startswith("\ufeff"):
             code = "\ufeff" + code
         record = {
-            "id": f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}",
+            "id": f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S-%f}-{secrets.token_hex(3)}",
             "path": site.path,
             "created": _now(),
             "status": READY if draft.passed else FAILED,
@@ -100,19 +100,19 @@ class Reviews:
 
     def latest(self, path: str) -> dict | None:
         """Return the newest draft for a source file."""
-        for file in sorted(self.drafts_dir.glob("*.json"), reverse=True):
-            record = json.loads(file.read_text(encoding="utf-8"))
-            if record["path"] == path:
-                return record
-        return None
+        return self.latest_by_path().get(path)
 
-    def approved(self) -> list[dict]:
-        """Return the newest draft of each file, where that draft was approved."""
+    def latest_by_path(self) -> dict[str, dict]:
+        """Return the newest draft for every source file in a single pass."""
         newest: dict[str, dict] = {}
         for file in sorted(self.drafts_dir.glob("*.json")):
             record = json.loads(file.read_text(encoding="utf-8"))
             newest[record["path"]] = record
-        return [record for record in newest.values() if record["status"] == APPROVED]
+        return newest
+
+    def approved(self) -> list[dict]:
+        """Return the newest draft of each file, where that draft was approved."""
+        return [record for record in self.latest_by_path().values() if record["status"] == APPROVED]
 
     def _write(self, record: dict) -> None:
         self.drafts_dir.mkdir(parents=True, exist_ok=True)
@@ -152,11 +152,19 @@ class Reviews:
                 raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
             self._unchanged(record, "changed while the checks ran")
 
+            targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
+            targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
+            written: list[tuple[Path, str]] = []
             try:
-                for edit in edits:
-                    _replace(_safe_target(self.project.root, edit.path), edit.after)
-                _replace(_safe_target(self.project.root, record["path"]), record["after"])
+                for dest, original, updated in targets:
+                    _replace(dest, updated)
+                    written.append((dest, original))
             except OSError as error:
+                for dest, original in reversed(written):
+                    try:
+                        _replace(dest, original)
+                    except OSError:
+                        pass
                 raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
             record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
             self._write(record)
@@ -201,7 +209,14 @@ class Reviews:
         """Return log entries, oldest first, and whether the chain is unbroken."""
         previous, entries, intact = "", [], True
         for line in self._log_lines():
-            entry = json.loads(line)
+            try:
+                entry = json.loads(line)
+                if not isinstance(entry, dict) or "previous" not in entry:
+                    intact = False
+                    continue
+            except ValueError:
+                intact = False
+                continue
             intact = intact and entry["previous"] == previous
             previous = digest(line)
             entries.append(entry)

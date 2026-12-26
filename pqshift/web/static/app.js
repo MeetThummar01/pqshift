@@ -6,6 +6,7 @@ let polling = null;
 let pollSeq = 0;
 let startLoginKey = "";
 let lastOpeningError = "";
+let pendingDetailRender = false;
 
 // Builds elements with text nodes only. Code and AI text must never be parsed as HTML.
 function h(tag, props = {}, ...children) {
@@ -232,6 +233,7 @@ async function cancelGoogleLogin() {
 }
 
 function render() {
+  pendingDetailRender = false;
   const busy = state.opening.running;
   byId("start").hidden = busy || Boolean(state.project);
   renderAiBanner(byId("ai-start"));
@@ -405,8 +407,12 @@ function decisionForm(draft) {
 }
 
 function diffView(text) {
-  const box = h("pre", { className: "diff", tabIndex: 0 }, text.split("\n").slice(2).map((line) =>
-    h("div", { className: line.startsWith("@@") ? "mark" : line[0] === "+" ? "add" : line[0] === "-" ? "cut" : "" }, line || " ")));
+  const box = h("pre", { className: "diff", tabIndex: 0 }, text.split("\n").slice(2).map((line) => {
+    const cls = line.startsWith("@@") || line.startsWith("--- ") || line.startsWith("+++ ")
+      ? "mark"
+      : line[0] === "+" ? "add" : line[0] === "-" ? "cut" : "";
+    return h("div", { className: cls }, line || " ");
+  }));
   box.setAttribute("aria-label", "Changes, line by line");
   return box;
 }
@@ -469,6 +475,7 @@ function watchJobs() {
           renderAiBanner(byId("ai-start"));
           byId("queue").replaceChildren(...state.items.map(queueRow));
           renderLog();
+          pendingDetailRender = true;
         }
         watchJobs();
       } else {
@@ -505,5 +512,12 @@ byId("open").onsubmit = (event) => {
   openProject(byId("target").value);
 };
 for (const button of document.querySelectorAll("[data-target]")) button.onclick = () => openProject(button.dataset.target);
+
+byId("detail").addEventListener("focusout", (event) => {
+  if (pendingDetailRender && (!event.relatedTarget || !byId("detail").contains(event.relatedTarget))) {
+    pendingDetailRender = false;
+    render();
+  }
+});
 
 refresh();

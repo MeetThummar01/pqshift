@@ -7,8 +7,10 @@ closely, and platform.py checks the versions that decide how connections are pro
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import threading
 import time
 import warnings
 from collections import Counter
@@ -30,6 +32,7 @@ MAX_READ = 600_000
 MAX_DRAFT = 120_000
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 ORDER = (rules.KEY, rules.FIX, rules.SETTING, rules.WAIT)
+_qscan_lock = threading.Lock()
 
 
 class ScanError(Exception):
@@ -104,17 +107,29 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
     npm = shutil.which("npm")
     if not npm:
         raise ScanError("Node.js 20 or newer is needed. Install it from https://nodejs.org and try again.")
-    progress("Installing the scanner, once")
-    folder.mkdir(parents=True, exist_ok=True)
-    for name in ("package.json", "package-lock.json"):
-        shutil.copy(LOCKED / name, folder / name)
-    # `npm ci` checks the download against the hashes in the lock file.
-    result = subprocess.run(
-        [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=folder,
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
-    )
-    if result.returncode or not entry.is_file():
-        raise ScanError(f"Could not install qScan: {result.stderr.strip()[-400:]}")
+    with _qscan_lock:
+        if entry.is_file():
+            return entry
+        progress("Installing the scanner, once")
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        staging = folder.with_name(f".qscan-{version}-{secrets.token_hex(4)}")
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            for name in ("package.json", "package-lock.json"):
+                shutil.copy(LOCKED / name, staging / name)
+            # `npm ci` checks the download against the hashes in the lock file.
+            result = subprocess.run(
+                [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=staging,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            )
+            staged_entry = staging / "node_modules/@quantakrypto/qscan/dist/cli.js"
+            if result.returncode or not staged_entry.is_file():
+                raise ScanError(f"Could not install qScan: {result.stderr.strip()[-400:]}")
+            if folder.exists():
+                shutil.rmtree(folder, ignore_errors=True)
+            os.replace(staging, folder)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     return entry
 
 
@@ -133,7 +148,7 @@ def run_qscan(root: Path, source: tuple[str, ...], progress: Callable[[str], Non
         try:
             result = subprocess.run(
                 [node, str(entry), str(target), "--format", "json", "--no-config-file"],
-                capture_output=True, text=True, encoding="utf-8", timeout=600,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
             )
         except subprocess.TimeoutExpired:
             raise ScanError("The scan did not finish within 10 minutes. Try one folder of the project.") from None
@@ -210,8 +225,26 @@ VERSION_FILE = re.compile(
 )
 
 
+_STR_OR_BLOCK_COMMENT = re.compile(
+    r'("""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|<!--[\s\S]*?-->)'
+)
+_STR_OR_ANY_COMMENT = re.compile(
+    r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#(?!include|\[|!|define|if|end|el)[^\n]*)',
+    re.M,
+)
+_PY_DOCSTRING = re.compile(r'^[ \t]*(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\')', re.M)
+
+
 def _strip_block_comments(text: str) -> str:
-    return re.sub(r"/\*.*?\*/|<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+    return _STR_OR_BLOCK_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
+
+
+def _strip_comments_for_pqc(path: str, text: str) -> str:
+    if path.endswith(".py"):
+        text = _PY_DOCSTRING.sub(lambda m: "\n" * m[0].count("\n"), text)
+    return _STR_OR_ANY_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
 
 
 def _read(root: Path, path: str, size: int) -> _Read:
@@ -233,7 +266,7 @@ def _read(root: Path, path: str, size: int) -> _Read:
     if path.endswith(".py") and (codeview.ASYMMETRIC in text or ("cryptography.hazmat.primitives" in text and "asymmetric" in text)):
         out.text = text  # worth a closer look even if qScan finds nothing
     if language and live:
-        clean = _strip_block_comments(text)
+        clean = _strip_comments_for_pqc(path, text)
         out.network = bool(platform.NETWORK.search(clean)) if is_code else False
         lowered = clean.lower()
         found = rules.PQC_NAME.search(clean) if any(clue in lowered for clue in rules.PQC_CLUES) else None
@@ -253,7 +286,7 @@ def _read(root: Path, path: str, size: int) -> _Read:
 
 def _extra(path: str, text: str) -> list[Finding]:
     found = []
-    clean = _strip_block_comments(text)
+    clean = _PY_DOCSTRING.sub(lambda m: "\n" * m[0].count("\n"), _strip_block_comments(text)) if path.endswith(".py") else _strip_block_comments(text)
     for rule, suffixes, pattern, algorithm, category, message in rules.EXTRA:
         if path.endswith(suffixes):
             for match in pattern.finditer(clean):
@@ -279,8 +312,8 @@ def _ours(finding: Finding) -> bool:
 
 
 def _combine(found: list[Finding], extra: list[Finding], text: str) -> list[Finding]:
-    clean = _strip_block_comments(text)
-    if any("MLKEM768" in line and not rules.COMMENT.match(line) for line in clean.splitlines()):
+    clean = _strip_comments_for_pqc("", text)
+    if any(rules.PQC_NAME.search(line) and not rules.COMMENT.match(line) for line in clean.splitlines()):
         found = [f for f in found if not f.rule.startswith("proxy-")]
     lines = {f.line for f in found}
     return found + [e for e in extra if e.line not in lines]
@@ -395,7 +428,7 @@ def rescan(project: Project, report: Report, path: str) -> None:
         report.done[:] = [done for done in report.done if not done.rule.startswith("runtime-")]
         if report.has_network:
             _connections(report, [runtime for runtimes in report.runtimes.values() for runtime in runtimes])
-    elif rules.PQC_NAME.search(_strip_block_comments(text)):
+    elif rules.PQC_NAME.search(_strip_comments_for_pqc(path, text)):
         report.done += filter(None, [_read(project.root, path, len(text)).pqc])
     report.sites.sort(key=lambda s: s.path)
 

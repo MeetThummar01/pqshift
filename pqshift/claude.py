@@ -83,7 +83,8 @@ def ask_claude_code(question: Question) -> dict:
     with tempfile.TemporaryDirectory(prefix="pqshift-ai-", ignore_cleanup_errors=True) as folder:
         try:
             result = subprocess.run(
-                command, input=question.prompt, cwd=folder, capture_output=True, text=True, encoding="utf-8", timeout=900,
+                command, input=question.prompt, cwd=folder, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=900,
             )
         except subprocess.TimeoutExpired:
             raise ClaudeError("Claude did not answer within 15 minutes.") from None
@@ -93,8 +94,9 @@ def ask_claude_code(question: Question) -> dict:
         reply = json.loads(result.stdout)
     except json.JSONDecodeError:
         raise ClaudeError(f"The Claude CLI failed: {(result.stderr or result.stdout).strip()[-500:]}") from None
-    if reply.get("is_error") or "structured_output" not in reply:
-        raise ClaudeError(f"The Claude CLI failed: {reply.get('result') or reply.get('subtype')}")
+    if not isinstance(reply, dict) or reply.get("is_error") or "structured_output" not in reply:
+        detail = reply.get("result") or reply.get("subtype") if isinstance(reply, dict) else "unexpected JSON shape"
+        raise ClaudeError(f"The Claude CLI failed: {detail}")
     return reply["structured_output"]
 
 

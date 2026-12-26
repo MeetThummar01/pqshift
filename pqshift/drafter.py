@@ -303,9 +303,13 @@ def write_draft(
             break
         failed = results[-1]
         failures.append(f"{failed.name}: {failed.detail}")
+        edit_note = ""
+        if edits:
+            shown_edits = "\n".join(f'<file path="{e.path}">\n{e.after}</file>' for e in edits)
+            edit_note = f"\nYour previous build_edits produced:\n{shown_edits}\n"
         notes = [
             *first_notes,
-            f'Your previous draft failed a check.\n<file path="previous draft">\n{code}</file>\n'
+            f'Your previous draft failed a check.\n<file path="previous draft">\n{code}</file>{edit_note}\n'
             f"Failed check: {failed.name}\n{failed.detail}\nFix the cause and return the whole file again.",
         ]
     return draft

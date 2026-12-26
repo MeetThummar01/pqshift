@@ -217,3 +217,50 @@ def test_docker_host_headers_workspace_confinement_and_home_isolation(tmp_path, 
     # review._safe_target rejects traversal outside project root
     with pytest.raises(review.ReviewError, match="outside the project"):
         review._safe_target(project.root, "../outside.py")
+
+
+def test_web_api_rejects_non_object_json_and_malformed_host(project):
+    app = web.create_app(project)
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.get("/api/state", headers={"Host": "evil:bad:port"}).status_code == 403
+    for path in ("/api/open", "/api/draft", "/api/ai/setup", "/api/ai/login", "/api/ai/login/cancel"):
+        res = client.post(path, data="[]", content_type="application/json", headers=headers)
+        assert res.status_code == 400
+
+
+def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypatch):
+    tested = project.with_tests(False)
+    (project.root / "pyproject.toml").write_bytes(b"[project]\nname = 'x'\n")
+    site = scanner.scan(tested)[0]
+    draft = drafter.Draft(
+        PQC_VAULT,
+        "Moved to ML-KEM.",
+        [],
+        [],
+        [checks.Check("ok", True, "ok")],
+        1,
+        "test",
+        edits=(checks.Edit("pyproject.toml", "[project]\nname = 'x'\n", "[project]\nname = 'x'\ndependencies = ['cryptography>=51']\n"),),
+    )
+    reviews = review.Reviews(tested)
+    record = reviews.save(site, RSA_VAULT, draft)
+    orig_replace = review._replace
+    calls = {"n": 0}
+
+    def fail_second(path, text):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return orig_replace(path, text)
+
+    monkeypatch.setattr(review, "_replace", fail_second)
+    with pytest.raises(review.ReviewError, match="Could not write changes"):
+        reviews.approve(record["id"], "Priya", record["after_sha256"])
+    assert (project.root / "pyproject.toml").read_text() == "[project]\nname = 'x'\n"
+    assert current(project) == RSA_VAULT
+
+    # Malformed line in log.jsonl marks intact=False instead of crashing
+    reviews.log_path.write_text("not-json\n", encoding="utf-8")
+    entries, intact = reviews.history()
+    assert entries == [] and intact is False

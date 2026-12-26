@@ -156,6 +156,8 @@ def scope_at(source: str, line: int) -> str:
                 walk(child, best)
             elif isinstance(child, ast.Assign) and not names and isinstance(child.targets[0], ast.Name):
                 best = [child.targets[0].id]
+            elif isinstance(child, ast.AnnAssign) and not names and isinstance(child.target, ast.Name):
+                best = [child.target.id]
             else:
                 walk(child, names)
 
@@ -170,7 +172,7 @@ def is_legacy(scope: str) -> bool:
 
 # Other languages. Indentation is enough to tell which declaration a line sits in.
 
-_LEGACY_NAME = re.compile(r"\b_*legacy\w*\s*[(=:{<]|\b(?:class|object|struct|interface|enum|module)\s+_*legacy", re.IGNORECASE)
+_LEGACY_NAME = re.compile(r"\b_*legacy\w*\s*[(=:{<]|\b(?:class|object|struct|interface|enum|module|impl)\s+_*legacy", re.IGNORECASE)
 _DECLARES = re.compile(
     r"^\s*(?:@\w+\s*)?(?:(?:public|private|protected|internal|static|final|const|let|var|val|export|async|pub(?:\(\w+\))?|override|readonly)\s+)*"
     r"(?:function|def|fun|func|fn|class|object|const|let|var|val|static|private|[\w<>\[\],.?*&]+\s+)[^=(]*\b_*legacy", re.IGNORECASE,
