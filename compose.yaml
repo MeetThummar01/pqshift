@@ -2,6 +2,7 @@ services:
   pqshift:
     build:
       context: .
+      target: runtime
       args:
         INSTALL_AGY: ${INSTALL_AGY:-1}
         UID: ${UID:-1000}
@@ -14,13 +15,59 @@ services:
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:rw,nosuid,nodev,exec,size=1g
+      - /tmp:rw,nosuid,nodev,exec,size=1g,uid=${UID:-1000},gid=${GID:-1000}
     volumes:
       - pqshift-data:/data
-      - ${PQSHIFT_WORKSPACE:-./sample_bank}:/workspace
+      - ${PQSHIFT_WORKSPACE:-pqshift-workspace}:/workspace
     environment:
       PQSHIFT_MODEL: ${PQSHIFT_MODEL:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
 
+  sandbox:
+    profiles: ["sandbox"]
+    build:
+      context: .
+      target: runtime
+      args:
+        INSTALL_AGY: ${INSTALL_AGY:-1}
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    ports:
+      - "127.0.0.1:8420:8420"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,exec,size=1g,uid=${UID:-1000},gid=${GID:-1000}
+      - /data:rw,nosuid,nodev,exec,size=512m,uid=${UID:-1000},gid=${GID:-1000}
+      - /workspace:rw,nosuid,nodev,size=256m,uid=${UID:-1000},gid=${GID:-1000}
+    environment:
+      PQSHIFT_MODEL: ${PQSHIFT_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+  test:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test
+      args:
+        INSTALL_AGY: ${INSTALL_AGY:-1}
+        UID: ${UID:-1000}
+        GID: ${GID:-1000}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,exec,size=1g,uid=${UID:-1000},gid=${GID:-1000}
+      - /data:rw,nosuid,nodev,exec,size=256m,uid=${UID:-1000},gid=${GID:-1000}
+      - /workspace:rw,nosuid,nodev,size=256m,uid=${UID:-1000},gid=${GID:-1000}
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+
 volumes:
   pqshift-data:
+  pqshift-workspace:

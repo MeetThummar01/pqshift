@@ -226,7 +226,7 @@ def create_app(
             view["draft"] = _draft_view(latest_map.get(item.site.path))
             items.append(view)
         for record in latest_map.values():
-            if record["status"] == review.APPROVED and record["path"] not in listed:
+            if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
                 items.append(_clean_item(now, record))
         entries, intact = reviews.history()
         return jsonify(
@@ -615,9 +615,11 @@ def _draft_view(record: dict | None) -> dict | None:
 
 def _item(space: Workspace, item: ranking.Ranked, latest: dict | None) -> dict:
     site, asset = item.site, item.asset
+    display_step = f"{site.review_note}. {site.step}" if site.review_note else site.step
     return {
         "path": site.path, "score": item.score, "band": "Upgraded" if site.legacy_only else item.band,
-        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": site.step, "action": site.action,
+        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": display_step,
+        "review_note": site.review_note, "action": site.action,
         "draftable": site.draftable, "upgraded": site.legacy_only, "tests": space.test_command(site.path) if site.draftable else "",
         "parts": [vars(part) for part in item.parts],
         "findings": [{"file": f.file, "line": f.line, "message": f.message, "snippet": f.snippet} for f in site.findings[:40]],
