@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import ai as ai_mod, antigravity, plan, ranking, review, target
+from pqshift import ai as ai_mod, antigravity, milestones, plan, ranking, review, target
 from pqshift.workspace import ERRORS, Workspace
 
 WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
@@ -203,7 +203,7 @@ def create_app(
         if now is None:
             return jsonify(
                 project=None, opening=opening_snap, ai=ai_info, ai_setup=setup_snap, ai_login=login_snap,
-                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True,
+                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True, milestones=None,
             )
         with now._lock:
             items, listed = [], set()
@@ -215,12 +215,16 @@ def create_app(
             for record in latest_map.values():
                 if record["status"] == review.APPROVED and record["path"] not in listed:
                     items.append(_clean_item(now, record))
+            approved_paths = {
+                path for path, rec in latest_map.items() if rec["status"] == review.APPROVED
+            }
+            ms = milestones.evaluate(now.project, ranked, approved_paths=approved_paths)
             entries, intact = now.reviews.history()
             return jsonify(
                 project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
                 ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
                 can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
-                log=entries[::-1], log_intact=intact, jobs=jobs_snap,
+                log=entries[::-1], log_intact=intact, jobs=jobs_snap, milestones=ms,
             )
 
     @app.get("/api/jobs")

@@ -80,6 +80,8 @@ For GitHub targets, pqshift clones into `~/.pqshift/repos` and stores state outs
 
 You can override guesses in `pqshift.toml`. Undescribed files without filename clues default to restricted sensitivity so nothing drops to the bottom silently. The default break year is 2035, matching [NIST IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf). When AI is enabled, it reads up to the 120 highest-risk files to describe what they protect and move third-party dependencies into the waiting list.
 
+**Proposed RBI milestone tracking.** `pqshift scan`, `pqshift plan`, and the web review page also show progress against the RBI expert panel consultation proposals (December 2026): high-priority systems (`Fix now`) by `2028-12-31` and wider adoption (all other items) by `2029-12-31`. These dates are proposals, not final rules, and you can override them in `pqshift.toml` under `[milestones]` (`priority_deadline` and `final_deadline` in `YYYY-MM-DD`). Each milestone is marked `Done`, `On track`, `At risk`, or `Overdue` based on `policy.migration_years`.
+
 **The draft and checks.** The model receives the target file, nearby callers and callees, and build files, with zero filesystem or shell tools enabled, then returns a replacement file and optional build dependency edits. Before anyone can approve a draft, pqshift runs automated checks in order:
 
 1. Syntax validation, using AST for Python or language tools like `node`, `gofmt`, `javac`, `rustfmt`, `php`, and `ruby` when installed.

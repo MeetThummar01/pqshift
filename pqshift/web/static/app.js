@@ -1,6 +1,6 @@
 const token = document.querySelector('meta[name="token"]').content;
 const byId = (id) => document.getElementById(id);
-let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, aside: [], opening: {} };
+let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, aside: [], opening: {}, milestones: null };
 let selected = decodeURIComponent(location.hash.slice(1)) || null;
 let polling = null;
 let pollSeq = 0;
@@ -65,6 +65,7 @@ async function refresh() {
 }
 
 const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "done" };
+const milestoneTone = { Done: "done", "On track": "done", "At risk": "next", Overdue: "now" };
 
 function loginStateKey() {
   const ai = state.ai || {};
@@ -247,6 +248,7 @@ function render() {
   byId("headline").textContent = state.headline + (done ? ` ${done} upgraded.` : "");
   byId("note").textContent = state.note;
   byId("note").hidden = !state.note;
+  renderMilestones();
   byId("queue").hidden = !state.items.length;
   byId("queue").replaceChildren(...state.items.map(queueRow));
   const item = state.items.find((i) => i.path === selected);
@@ -418,6 +420,26 @@ function diffView(text) {
 }
 
 const when = (time) => new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+
+function renderMilestones() {
+  const box = byId("milestones");
+  const ms = state.milestones;
+  if (!ms || !Array.isArray(ms.items) || !ms.items.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren(
+    h("p", { className: "soft" }, ms.notice),
+    h("div", { className: "milestone-grid" }, ms.items.map((m) =>
+      h("div", { className: "milestone-card" },
+        h("div", { className: "milestone-head" },
+          h("strong", {}, `${m.label} (${m.deadline})`),
+          h("span", { className: `milestone-status ${milestoneTone[m.status] || "plan"}` }, m.status)),
+        h("div", { className: "soft" }, `${m.scope}. ${m.upgraded}/${m.total} upgraded, ${m.remaining} left, ${m.days_left} days left.`))))
+  );
+}
 
 function renderLog() {
   byId("log-title").textContent = state.log_intact === false ? "Decision log. Warning: someone has edited it." : `Decision log (${state.log.length})`;
