@@ -17,7 +17,7 @@ PQC_NAME = re.compile(
     re.IGNORECASE,
 )
 PQC_CLUES = ("kem", "dsa", "kyber", "dilithium", "sphincs", "falcon", "sntrup")  # a quick test before the slow one
-COMMENT = re.compile(r"^\s*(?://|\*|/\*|#(?!include|\[|!|if|define)|--\s|<!--|;)")
+COMMENT = re.compile(r"^\s*(?://|/\*|#(?!include|\[|!|if|define)|--\s|<!--)")
 
 # Real security problems, but not ones a quantum computer causes. They are counted, not ranked.
 OTHER_PROBLEMS = re.compile(
