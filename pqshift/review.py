@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from difflib import unified_diff
 from pathlib import Path
 
-from pqshift import checks
+from pqshift import checks, migrate
 from pqshift.checks import Edit
 from pqshift.config import Project
 from pqshift.drafter import Draft
@@ -61,13 +61,23 @@ class Reviews:
 
     # Drafts
 
-    def save(self, site: Site, before: str, draft: Draft) -> dict:
+    def save(
+        self,
+        site: Site,
+        before: str,
+        draft: Draft,
+        kind: str = "upgrade",
+        source_path: str = "",
+    ) -> dict:
         code = draft.code.replace("\n", "\r\n") if "\r\n" in before else draft.code
         if before.startswith("\ufeff") and not code.startswith("\ufeff"):
             code = "\ufeff" + code
+        record_path = migrate.script_relpath(source_path or site.path) if kind == "migration" else site.path
         record = {
             "id": f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S-%f}-{secrets.token_hex(3)}",
-            "path": site.path,
+            "kind": kind,
+            "path": record_path,
+            "source_path": source_path or site.path,
             "created": _now(),
             "status": READY if draft.passed else FAILED,
             "roles": site.roles,
@@ -139,11 +149,15 @@ class Reviews:
             self._unchanged(record, "has changed since this draft was written")
 
             # Other files may have changed since the draft was tested, so test it again.
-            edits = tuple(Edit(**edit) for edit in record.get("edits", []))
-            findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
-            site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
-            project = self.project.with_tests(record.get("tested", self.project.run_tests))
-            results = checks.run_all(project, site, record["before"], record["after"], edits)
+            if record.get("kind") == "migration":
+                edits = ()
+                results = migrate.run_checks(self.project, record.get("source_path") or record["path"], record["after"])
+            else:
+                edits = tuple(Edit(**edit) for edit in record.get("edits", []))
+                findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
+                site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
+                project = self.project.with_tests(record.get("tested", self.project.run_tests))
+                results = checks.run_all(project, site, record["before"], record["after"], edits)
             record["checks"] = [asdict(check) for check in results]
             if results[-1].passed is False:
                 record["status"] = FAILED
@@ -152,8 +166,13 @@ class Reviews:
                 raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
             self._unchanged(record, "changed while the checks ran")
 
-            targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
-            targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
+            if record.get("kind") == "migration":
+                dest = _safe_target(self.project.state_dir, record["path"])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                targets = [(dest, record["before"], record["after"])]
+            else:
+                targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
+                targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
             written: list[tuple[Path, str]] = []
             try:
                 for dest, original, updated in targets:
@@ -172,6 +191,12 @@ class Reviews:
         return record
 
     def _unchanged(self, record: dict, problem: str) -> None:
+        if record.get("kind") == "migration":
+            dest = _safe_target(self.project.state_dir, record["path"])
+            current = dest.read_bytes().decode("utf-8") if dest.exists() else ""
+            if current != record["before"]:
+                raise ReviewError(f"{record['path']} {problem}. Draft it again.")
+            return
         for item in (record, *record.get("edits", [])):
             if read_source(self.project, item["path"]) != item["before"]:
                 raise ReviewError(f"{item['path']} {problem}. Draft it again.")

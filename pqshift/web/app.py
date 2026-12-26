@@ -213,7 +213,7 @@ def create_app(
                 listed.add(item.site.path)
                 items.append(_item(now, item, latest_map.get(item.site.path)))
             for record in latest_map.values():
-                if record["status"] == review.APPROVED and record["path"] not in listed:
+                if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
                     items.append(_clean_item(now, record))
             entries, intact = now.reviews.history()
             return jsonify(

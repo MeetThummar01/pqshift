@@ -55,6 +55,7 @@ uv run pqshift login
 uv run pqshift scan <target>
 uv run pqshift plan <target> -o plan.md
 uv run pqshift draft <target> --top 3 --run-tests
+uv run pqshift migrate-draft <target> --file <path>
 uv run pqshift show <target> <draft-id>
 uv run pqshift approve <target> <draft-id> --by "Your name"
 uv run pqshift reject <target> <draft-id> --by "Your name" --reason "Why"
@@ -93,7 +94,7 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 
 ## Limits to know before running on real bank code
 
-- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data.
+- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data. For already-upgraded Python files with `stored = true` in `pqshift.toml`, `pqshift migrate-draft <target> --file <path>` asks AI to draft a standalone migration script, runs static safety checks, and writes approved scripts under `<state>/migrations/` (never into your project source tree). pqshift never reads, writes, or runs migrations against your real stored data; you run the approved script yourself, starting with its default dry run.
 - **Single-file drafting.** pqshift edits one source file plus build files per draft. Coupled files that share typed classical keys across modules still need coordinated changes noted in `before_release`.
 - **Checks are not a sandbox.** Enabling `--run-tests` runs the target project's test suite and AI-written code on your machine. Run untrusted repositories inside an isolated VM or container.
 - **Code goes to your AI provider.** Target files and related project files are sent to Google Antigravity or Anthropic unless you pass `--ai off`.
