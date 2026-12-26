@@ -89,6 +89,17 @@ def test_check_safe_blocks_indirect_aliasing_and_check_replacement_handles_type_
         "    s, ct = key.public_key().encapsulate()\n    return ct + s + note\n"
     )
     assert checks.check_replacement(project, SITE, hinted).passed
+    checked = hinted + "def is_old(key):\n    return isinstance(key, rsa.RSAPrivateKey)\n"
+    assert checks.check_replacement(project, SITE, checked).passed
+    # Naming RSA without calling it there must not hide it: it can be called under the new name
+    for hidden in (
+        "make = rsa.generate_private_key\n",
+        "def old():\n    make = rsa.generate_private_key\n    return make(public_exponent=65537, key_size=2048)\n",
+        "def old(make=rsa.generate_private_key):\n    return make(public_exponent=65537, key_size=2048)\n",
+        "makers = {'old': rsa.generate_private_key}\n",
+        "make: rsa.generate_private_key = rsa.generate_private_key\n",
+    ):
+        assert not checks.check_replacement(project, SITE, hinted + hidden).passed, hidden
 
     sig_site = Site("app/sign.py", [], ["RSA"], ["signature"])
     fake_sig = "def verify(k, m, s):\n    return k.verify(s, m)\n"

@@ -72,7 +72,7 @@ function loginStateKey() {
   const setup = state.ai_setup || {};
   const login = state.ai_login || {};
   return [
-    ai.provider, ai.installed, ai.logged_in, ai.account, ai.headless,
+    ai.provider, ai.installed, ai.logged_in, ai.account, ai.headless, ai.offer_google,
     setup.running, setup.phase, setup.error,
     login.running, login.phase, login.login_id, login.auth_url, login.code_submitted, login.error,
   ].join("|");
@@ -143,7 +143,7 @@ function buildLoginNodes(compact = false) {
     return nodes;
   }
 
-  if (ai.provider === "antigravity" && !ai.logged_in) {
+  if (ai.offer_google || (ai.provider === "antigravity" && !ai.logged_in)) {
     const btn = h("button", { type: "button", className: compact ? "act" : "act quiet", style: "margin-right:10px" }, "Sign in with Google");
     btn.onclick = () => startGoogleLogin();
     const nodes = [btn];
@@ -152,7 +152,8 @@ function buildLoginNodes(compact = false) {
       codeBtn.onclick = () => startGoogleLogin(true);
       nodes.push(codeBtn);
     }
-    nodes.push(compact ? "Sign in with your Google Account to draft replacements." : "Sign in with your Google Account to turn on AI triage and drafting.");
+    if (ai.offer_google) nodes.push(`Using ${ai.label} for now. Sign in with Google to use Antigravity.`);
+    else nodes.push(compact ? "Sign in with your Google Account to draft replacements." : "Sign in with your Google Account to turn on AI triage and drafting.");
     if (errorMsg) nodes.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
     return nodes;
   }
@@ -322,6 +323,7 @@ function draftSection(item) {
       }
       return [...out, h("p", {}, state.ai?.message || "Drafting needs Antigravity or Claude.")];
     }
+    if (state.ai?.offer_google) out.push(h("div", { className: "login-box", style: "margin-bottom:12px" }, ...buildLoginNodes(true)));
     return [...out, h("p", { style: "margin-bottom:12px" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
   }
 

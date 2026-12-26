@@ -3,7 +3,7 @@
 import os
 import shutil
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 class AIError(Exception):
@@ -35,6 +35,7 @@ class AIStatus:
     logged_in: bool
     account: str = ""
     message: str = ""
+    offer_google: bool = False  # Claude is standing in until someone signs in to Antigravity
 
 
 def _claude_status(name: str) -> AIStatus:
@@ -82,7 +83,7 @@ def resolve(name: str = "auto") -> tuple[AIStatus, str, Ask | None]:
         else:
             return agy_probe or antigravity.probe(), "no AI", None
 
-    st = _claude_status(name)
+    st = replace(_claude_status(name), offer_google=agy_probe is not None)
     if name == "api":
         return st, "Claude API", claude.ask_api
     return st, "Claude Code login", claude.ask_claude_code

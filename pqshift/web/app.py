@@ -97,6 +97,7 @@ def create_app(
             "logged_in": st.logged_in,
             "account": st.account,
             "message": st.message,
+            "offer_google": st.offer_google,
             "headless": antigravity.is_headless(),
             "setup_running": setup_snap["running"],
             "login_running": login_snap["running"],

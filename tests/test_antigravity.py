@@ -209,6 +209,10 @@ def test_antigravity_probe_and_choose_states(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
     label_fb, ask_fb = ai.choose("auto")
     assert label_fb == "Claude API" and ask_fb is not None
+    # Antigravity stays the first choice, so the page must keep offering Google sign-in
+    assert ai.status("auto").offer_google and not ai.status("api").offer_google
+    page = web.create_app(ai="auto").test_client().get("/api/state", headers={"Host": "127.0.0.1"}).get_json()
+    assert page["ai"]["provider"] == "api" and page["ai"]["offer_google"]
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
     _install_fake_agy(tmp_path, monkeypatch, mode="ok")
