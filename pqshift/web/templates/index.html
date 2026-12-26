@@ -2,24 +2,17 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <title>pqshift</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <script type="module" src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
 <body data-token="{{ token }}" data-sample="{{ sample }}" data-workspace="{{ workspace }}" data-in-docker="{{ '1' if in_docker else '' }}">
-  <header class="top">
-    <b>pqshift</b>
-    <button id="project-button" type="button" popovertarget="project-pop" hidden><span id="project-name"></span><span class="chevron"></span></button>
-    <span class="space"></span>
-    <button id="ai-button" type="button" popovertarget="ai-pop"></button>
-    <button id="menu-button" type="button" popovertarget="menu-pop" aria-label="More" hidden><span class="dots"></span></button>
-  </header>
-  <div id="project-pop" class="pop left" popover></div>
-  <div id="ai-pop" class="pop" popover></div>
-  <div id="menu-pop" class="pop menu" popover></div>
-  <p id="notice" class="notice" role="alert" hidden></p>
   <div id="app"></div>
+  <div id="project-pop" class="pop" popover></div>
+  <div id="progress-pop" class="pop" popover></div>
+  <div id="ai-pop" class="pop" popover></div>
+  <div id="notice" class="notice" role="alert" hidden></div>
   <noscript>pqshift needs JavaScript.</noscript>
 </body>
 </html>

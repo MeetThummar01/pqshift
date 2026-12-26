@@ -22,7 +22,7 @@ uv run pqshift login
 
 To use Claude, install [Claude Code](https://claude.com/claude-code) and run `uv run pqshift login --claude`, or set `ANTHROPIC_API_KEY`.
 
-Click the AI's name at the top right of the review page to sign in to either one and to choose which goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
+Click the AI's name at the bottom of the file list to sign in to either one and to choose which goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
 
 On the command line, `--ai antigravity` or `--ai claude` uses only that one, `--ai api` or `--ai claude-code` picks how to reach Claude, and `--ai off` only scans. Override the model with `--model` or `PQSHIFT_MODEL`. Every draft and decision records which AI and model wrote the code.
 
@@ -47,7 +47,7 @@ docker compose --profile sandbox run --rm --service-ports sandbox
 docker compose --profile test run --rm test
 ```
 
-Open `http://127.0.0.1:8420`, click **Sign in with Google** or **Sign in with Claude**, open the link in your own browser, sign in, and paste the code back into the page. The `pqshift-data` volume keeps both logins, your choice of AI, cloned GitHub repositories, and logs when the container is rebuilt. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`, or `pqshift login --claude`.
+Open `http://127.0.0.1:8420`, click **Sign in to AI**, choose **Sign in with Google** or **Sign in with Claude**, open the link in your own browser, sign in, and paste the code back into the page. The `pqshift-data` volume keeps both logins, your choice of AI, cloned GitHub repositories, and logs when the container is rebuilt. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`, or `pqshift login --claude`.
 
 When approving edits on a bind-mounted Linux repository under `/workspace` where your host user ID differs from `1000`, pass matching build arguments so both `/data` and `/workspace` stay writable:
 
@@ -64,7 +64,9 @@ uv run pqshift sample_bank
 uv run pqshift https://github.com/owner/project
 ```
 
-The list on the left shows what needs you, what AI is working on, and what is left to fix. While AI drafts, the page shows each step as it happens: the files it reads, its thinking, the code it writes, and each check. The steps and the thinking stay with the draft, so a reviewer can see how it was made.
+The list on the left shows what needs you, what AI is working on, and what is left to fix, most urgent first. While AI drafts, the page shows each step as it happens: the files it reads, its thinking, the code it writes, and each check. A finished step closes itself, and you can open any of them again. The steps and the thinking stay with the draft, so a reviewer can see how it was made.
+
+The box at the bottom holds the next thing to do. In a review, approve the draft, or write what should be different and send it back to AI. **Set aside** takes a file out of the list without changing anything: it still counts as not upgraded, your browser remembers it, and you can bring it back.
 
 The same workflow runs in a terminal:
 

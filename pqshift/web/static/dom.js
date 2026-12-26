@@ -42,6 +42,8 @@ function update(node, v) {
     if (node.data !== v.text) node.data = v.text;
     return;
   }
+  if (node.was.v === v) return; // the same description as last time, such as a long diff
+  node.was.v = v;
   const old = node.was.props;
   for (const name in old) if (!(name in v.props)) setProp(node, name, undefined, old[name]);
   sync(node, v.kids);
@@ -82,15 +84,20 @@ export function rich(text) {
       : part.length > 4 && part.startsWith("**") && part.endsWith("**") ? h("strong", {}, part.slice(2, -2)) : part);
 }
 
-const svg = (size, props, ...kids) => h("svg", { width: size, height: size, viewBox: `0 0 ${size} ${size}`, "aria-hidden": "true", ...props }, ...kids);
-const ring = (cls) => h("circle", { cx: 9, cy: 9, r: 7, class: cls });
+const svg = (cls, ...kids) => h("svg", { width: 16, height: 16, viewBox: "0 0 16 16", "aria-hidden": "true", class: `ic ${cls}` }, ...kids);
+const line = (d) => () => svg("line", h("path", { d }));
 
 export const icons = {
-  ok: () => svg(18, { class: "ic" }, h("circle", { cx: 9, cy: 9, r: 8, class: "f-ok" }), h("path", { d: "M5.5 9.3l2.4 2.4 4.6-5", class: "s-panel" })),
-  live: () => svg(18, { class: "ic spin" }, ring("s-line"), h("path", { d: "M9 2a7 7 0 0 1 7 7", class: "s-live" })),
-  wait: () => svg(18, { class: "ic" }, ring("s-line")),
-  you: () => svg(18, { class: "ic" }, ring("s-you"), h("circle", { cx: 9, cy: 9, r: 2.6, class: "f-you" })),
-  skip: () => svg(18, { class: "ic" }, ring("s-you"), h("path", { d: "M6 9h6", class: "s-you" })),
-  bad: () => svg(18, { class: "ic" }, h("circle", { cx: 9, cy: 9, r: 8, class: "f-bad" }), h("path", { d: "M6.2 6.2l5.6 5.6M11.8 6.2l-5.6 5.6", class: "s-panel" })),
-  arrow: () => h("svg", { width: 22, height: 12, viewBox: "0 0 22 12", role: "img", "aria-label": "becomes" }, h("path", { d: "M1 6h19M15 1l5 5-5 5", class: "s-ink" })),
+  ok: () => svg("ok", h("path", { d: "M3.2 8.6l3 3 6.6-7" })),
+  bad: () => svg("bad", h("path", { d: "M4 4l8 8M12 4l-8 8" })),
+  skip: () => svg("you", h("path", { d: "M3.5 8h9" })),
+  wait: () => svg("faint", h("circle", { cx: 8, cy: 8, r: 2 })),
+  live: () => svg("live", h("circle", { cx: 8, cy: 8, r: 5.8, class: "track" }), h("path", { d: "M8 2.2A5.8 5.8 0 0 1 13.8 8" })),
+  chev: line("M6 3.8L10.2 8 6 12.2"),
+  side: line("M2 4.2C2 3 2.8 2.5 4 2.5h8c1.200 0 2 .5 2 1.700v7.600c0 1.200-.8 1.700-2 1.700H4c-1.200 0-2-.5-2-1.700zM6.200 2.700v10.600"),
+  diff: line("M8 2.500v6M5 5.500h6M5 12.500h6"),
+  aside: line("M2 3h12v3H2zM3.200 6v7h9.600V6M6.500 8.700h3"),
+  close: line("M4 4l8 8M12 4l-8 8"),
+  right: line("M3 8h10M9 4l4 4-4 4"),
+  up: line("M8 13V3M4 7l4-4 4 4"),
 };
