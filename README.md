@@ -27,7 +27,20 @@ You can also click **Set up and Sign in with Google** inside the web review page
 Run pqshift inside an isolated, read-only container with `qscan`, Node 24, and the Linux Antigravity CLI pre-installed:
 
 ```
+docker compose up --build
+```
+
+Without `PQSHIFT_WORKSPACE`, the container seeds an isolated copy of `sample_bank` inside a container-only `/workspace` volume so nothing on your host changes. Point at a real host repository when ready:
+
+```
 PQSHIFT_WORKSPACE=/path/to/repo docker compose up --build
+```
+
+For completely ephemeral testing with memory-only `/data` and `/workspace` storage, or to run the full `pytest` suite completely inside Docker:
+
+```
+docker compose --profile sandbox run --rm --service-ports sandbox
+docker compose --profile test run --rm test
 ```
 
 Open `http://127.0.0.1:8420`, click **Sign in with Google**, follow the Google sign-in link in your desktop browser, and paste the authorization code or callback URL back into the page. The `pqshift-data` volume preserves Google credentials, cloned GitHub repositories, and logs across container rebuilds. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`.
