@@ -71,6 +71,7 @@ def create_app(
     active_login: dict[str, object] = {"session": None, "cancelled": False}
     active_setup: dict[str, bool] = {"cancelled": False}
     ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
+    state_cache: dict[str, object] = {"key": None, "body": None}
     lock = threading.RLock()
 
     def current_ai(refresh: bool = False) -> dict:
@@ -206,6 +207,25 @@ def create_app(
                 ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True,
             )
         with now._lock:
+            cache_key = (
+                id(now),
+                now.reviews.cache_stamp(),
+                tuple((s.path, s.legacy_only, s.step, s.review_note, s.action, s.draftable, s.reason, len(s.findings), tuple(s.algorithms)) for s in now.report.sites),
+                (len(now.report.waiting), len(now.report.leave), len(now.report.done), len(now.report.other)),
+                tuple(sorted(now.project.assets.keys())),
+                tuple(sorted((k, v.data, v.sensitivity, v.protect_years, v.exposure, v.stored, v.owner, v.source) for k, v in now.project.guesses.items())),
+                now.note,
+                bool(now.ask),
+                now.project.run_tests,
+                tuple(sorted(ai_info.items())),
+                tuple(sorted(opening_snap.items())),
+                tuple((k, tuple(sorted(v.items()))) for k, v in sorted(jobs_snap.items())),
+                tuple(sorted(setup_snap.items())),
+                tuple(sorted(login_snap.items())),
+                tuple(sorted(triage_snap.items())),
+            )
+            if state_cache["key"] == cache_key and state_cache["body"] is not None:
+                return app.response_class(state_cache["body"], mimetype="application/json")
             items, listed = [], set()
             ranked = now.ranked
             latest_map = now.reviews.latest_by_path()
@@ -216,12 +236,15 @@ def create_app(
                 if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
                     items.append(_clean_item(now, record))
             entries, intact = now.reviews.history()
-            return jsonify(
+            resp = jsonify(
                 project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
                 ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
                 can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
                 log=entries[::-1], log_intact=intact, jobs=jobs_snap,
             )
+            state_cache["key"] = cache_key
+            state_cache["body"] = resp.get_data()
+            return resp
 
     @app.get("/api/jobs")
     def job_list():

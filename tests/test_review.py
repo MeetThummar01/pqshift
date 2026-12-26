@@ -266,6 +266,56 @@ def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypat
     assert entries == [] and intact is False
 
 
+def test_state_cache_matches_uncached_bytes_and_invalidates_on_draft_or_log_change(project):
+    site = scanner.scan(project)[0]
+    reviews = review.Reviews(project)
+    draft = drafter.Draft(PQC_VAULT, "Initial summary", [], [], [checks.Check("ok", True, "ok")], 1, "test")
+    record = reviews.save(site, RSA_VAULT, draft)
+
+    # Create additional draft files and verify cached poll matches an uncached app instance byte-for-byte.
+    for idx in range(50):
+        extra = dict(record, id=f"20260101-000000-{idx:06d}-abc{idx:03x}", path=f"app/extra_{idx % 5}.py")
+        (reviews.drafts_dir / f"{extra['id']}.json").write_text(json.dumps(extra), encoding="utf-8")
+
+    def open_client():
+        app = web.create_app(str(project.root), ai="off")
+        app.config["OPEN"](str(project.root))
+        c = app.test_client()
+        for _ in range(200):
+            if c.get("/api/state").get_json()["project"] is not None:
+                return app, c
+            time.sleep(0.05)
+        pytest.fail("project did not finish opening")
+
+    app, client = open_client()
+    first = client.get("/api/state").get_data()
+    second = client.get("/api/state").get_data()
+    assert first == second
+
+    _, fresh_client = open_client()
+    assert fresh_client.get("/api/state").get_data() == second
+
+    # Changing an existing draft file on disk must be visible on the very next poll.
+    draft_file = reviews.drafts_dir / f"{record['id']}.json"
+    updated = json.loads(draft_file.read_text(encoding="utf-8"))
+    updated["summary"] = "Updated summary after edit"
+    draft_file.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+    third = client.get("/api/state")
+    assert third.get_json()["items"][0]["draft"]["summary"] == "Updated summary after edit"
+
+    # Rejecting a draft updates both the draft and log on the very next poll.
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.post("/api/reject", json={"draft": record["id"], "reviewer": "Priya", "reason": "Needs work"}, headers=headers).status_code == 200
+    fourth = client.get("/api/state").get_json()
+    assert fourth["items"][0]["draft"]["status"] == "rejected"
+    assert fourth["log"][0]["event"] == "rejected"
+
+    # Removing the draft file invalidates the cache on the next poll.
+    draft_file.unlink()
+    fifth = client.get("/api/state").get_json()
+    assert fifth["items"][0]["draft"] is None
+
+
 def _concurrent_save_worker(root_str: str, worker_id: int, count: int) -> None:
     from pqshift import config as cfg, drafter as dr, review as rev_mod
     from pqshift.scanner import Site
