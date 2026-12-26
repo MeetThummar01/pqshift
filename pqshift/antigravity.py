@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ import acp
 import acp.schema as s
 
 from pqshift import target
-from pqshift.ai import AIError, AIStatus, AuthRequiredError, Question
+from pqshift.ai import AIError, AIStatus, AuthRequiredError, Question, Reply
 
 STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB so large JSON-RPC file payloads never overrun 64 KiB
 PROBE_TIMEOUT = 10.0
@@ -547,11 +548,20 @@ def _safe_choice(choices: list[tuple[str, str]]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _Selected:
+    """What the session is set to. Antigravity's replies don't name the model that answered."""
+
+    model: str = ""
+    model_name: str = ""
+    effort: str = ""
+
+
 async def _configure_session(
     conn: Any, session: s.NewSessionResponse, question: Question, forced_model: str = "",
-) -> str:
-    """Apply model, effort, and non-turbo mode on the ACP session; return resolved model name."""
-    resolved = forced_model or question.model
+) -> _Selected:
+    """Apply model, effort, and non-turbo mode on the ACP session; return the model and effort it is set to."""
+    model = model_name = effort = ""
     options = list(session.config_options or [])
     saw_mode = False
 
@@ -562,16 +572,18 @@ async def _configure_session(
     if model_opt is not None:
         choices = _flatten_options(getattr(model_opt, "options", []))
         chosen = _pick_model(choices, forced_model or question.model, question.tier, strict=not forced_model)
+        model = getattr(model_opt, "current_value", None) or ""
         if chosen:
-            resolved = chosen
-            if chosen != getattr(model_opt, "current_value", None):
+            if chosen != model:
                 resp = await asyncio.wait_for(
                     conn.set_config_option(model_opt.id, session.session_id, chosen), timeout=PROBE_TIMEOUT,
                 )
+                model = chosen
                 if getattr(resp, "config_options", None):
                     options = list(resp.config_options)
-        elif not resolved:
-            resolved = getattr(model_opt, "current_value", "") or "antigravity-default"
+                    confirmed = find_opt(lambda o: o.id == model_opt.id)
+                    model = getattr(confirmed, "current_value", None) or chosen
+        model_name = dict(choices).get(model, model)
 
     effort_opt = find_opt(
         lambda o: (getattr(o, "category", None) or "").lower() == "thought_level" or o.id.lower() in ("thought_level", "effort")
@@ -579,10 +591,12 @@ async def _configure_session(
     if effort_opt is not None:
         choices = _flatten_options(getattr(effort_opt, "options", []))
         target_val = next((v for v, _ in choices if v.lower() == question.effort.lower()), None)
-        if target_val and target_val != getattr(effort_opt, "current_value", None):
+        effort = getattr(effort_opt, "current_value", None) or ""
+        if target_val and target_val != effort:
             await asyncio.wait_for(
                 conn.set_config_option(effort_opt.id, session.session_id, target_val), timeout=PROBE_TIMEOUT,
             )
+            effort = target_val
 
     mode_opt = find_opt(lambda o: (getattr(o, "category", None) or "").lower() == "mode" or o.id.lower() == "mode")
     if mode_opt is not None:
@@ -599,7 +613,7 @@ async def _configure_session(
         if safe and safe != getattr(session.modes, "current_mode_id", None):
             await asyncio.wait_for(conn.set_session_mode(session.session_id, safe), timeout=PROBE_TIMEOUT)
 
-    return resolved or "antigravity-default"
+    return _Selected(model, model_name, effort)
 
 
 def _account_label(resp: s.AuthStatusResponse) -> str:
@@ -1163,7 +1177,7 @@ def _format_prompt(question: Question, use_system_field: bool) -> str:
     return "\n\n".join(parts)
 
 
-async def _ask_once_async(exe: str, question: Question, forced_model: str = "") -> tuple[dict, str]:
+async def _ask_once_async(exe: str, question: Question, forced_model: str = "") -> Reply:
     cmd, args = _launch_args(exe, *_acp_args(exe))
     with tempfile.TemporaryDirectory(prefix="pqshift-acp-", ignore_cleanup_errors=True) as temp_dir:
         stderr_path = Path(temp_dir) / "stderr.log"
@@ -1196,7 +1210,7 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
                             raise AuthRequiredError("Sign in with your Google Account (pqshift login) to use Antigravity.") from error
                         raise
                     client.session_id = session.session_id
-                    resolved = await _configure_session(conn, session, question, forced_model)
+                    selected = await _configure_session(conn, session, question, forced_model)
 
                     text = _format_prompt(question, supports_sys)
                     for repair_turn in range(2):
@@ -1240,7 +1254,7 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
                             parsed = _extract_json(raw)
                             errors = _validate_schema(parsed, question.schema)
                             if not errors:
-                                return parsed, resolved
+                                return Reply(parsed, selected.model, selected.model_name, selected.effort)
                             problem = "; ".join(errors[:5])
                         except ValueError as err:
                             problem = str(err)
@@ -1277,8 +1291,7 @@ def ask_antigravity(question: Question) -> dict:
     for idx, forced in enumerate(models_to_try):
         for delay in (2, 5, None):
             try:
-                parsed, _ = _run_coro(_ask_once_async(exe, question, forced))
-                return parsed
+                return _run_coro(_ask_once_async(exe, question, forced))
             except AuthRequiredError:
                 raise
             except TimeoutError:

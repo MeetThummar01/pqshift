@@ -259,7 +259,7 @@ def test_claude_rate_limit_fallback_and_choose(monkeypatch):
     try:
         out = claude.ask_api(claude.Question("sys", "hi", drafter.SCHEMA, "claude-opus-5-6"))
         assert out["code"] == "ok"
-        assert calls[-1] == "claude-sonnet-5-6"
+        assert calls[-1] == out.model == "claude-sonnet-5-6"
     finally:
         server.shutdown()
 

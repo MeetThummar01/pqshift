@@ -27,6 +27,16 @@ class Question:
 Ask = Callable[[Question], dict]
 
 
+class Reply(dict):
+    """An AI's answer, plus which model wrote it."""
+
+    def __init__(self, data: dict, model: str = "", model_name: str = "", effort: str = ""):
+        super().__init__(data)
+        self.model = model
+        self.model_name = model_name or model
+        self.effort = effort
+
+
 @dataclass(frozen=True)
 class AIStatus:
     provider: str

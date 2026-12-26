@@ -646,7 +646,7 @@ def _draft_view(record: dict | None) -> dict | None:
         "attempts", "failures", "source", "after_sha256", "reviewer", "decided", "reason",
     )
     return {k: record[k] for k in keep if k in record} | {
-        "diff": review.diff(record), "also": [edit["path"] for edit in record.get("edits", [])],
+        "written_by": review.written_by(record), "diff": review.diff(record), "also": [edit["path"] for edit in record.get("edits", [])],
     }
 
 

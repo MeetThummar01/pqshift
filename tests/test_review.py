@@ -37,6 +37,29 @@ def test_approval_applies_the_draft_and_records_who(saved):
         reviews.approve(record["id"], "Priya", record["after_sha256"])
 
 
+def test_the_model_is_recorded_with_the_draft_and_the_decision(project, capsys):
+    site, reviews = scanner.scan(project)[0], review.Reviews(project)
+    ask = lambda q: ai.Reply(reply(PQC_VAULT), "gemini-helium", "Gemini Helium", q.effort)
+    record = reviews.save(site, RSA_VAULT, drafter.write_draft(project, site, RSA_VAULT, ask, "Antigravity (Google)"))
+    line = "Antigravity (Google) · Gemini Helium · high effort"
+    assert review.written_by(record) == line
+    reviews.approve(record["id"], "Priya", record["after_sha256"])
+    entries, intact = reviews.history()
+    assert intact and [(e["source"], e["model"], e["effort"]) for e in entries] == [("Antigravity (Google)", "gemini-helium", "high")] * 2
+    cli.main(["show", str(project.root), record["id"]])
+    assert f"Written by: {line}" in capsys.readouterr().out
+    client = web.create_app(str(project.root), ai="off")
+    client.config["OPEN"](str(project.root))
+    client = client.test_client()
+    for _ in range(200):
+        if not client.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.05)
+    assert client.get("/api/state").get_json()["items"][0]["draft"]["written_by"] == line
+    # Drafts saved before this was recorded say so
+    assert review.written_by({"source": "Claude API"}) == "Claude API · model not recorded"
+
+
 def test_nothing_is_applied_without_a_name_or_the_reviewed_code(saved):
     project, reviews, record = saved
     with pytest.raises(review.ReviewError, match="name"):

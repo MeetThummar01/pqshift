@@ -245,6 +245,7 @@ def test_antigravity_acp_isolation_models_and_repair(tmp_path, monkeypatch):
     q_strong = ai.Question("sys", "draft", drafter.SCHEMA, effort="high", tier="strong")
     out = antigravity.ask_antigravity(q_strong)
     assert out["code"] == "model=gemini-4-neon;effort=high;mode=read-only;sys=append;has_sys_tag=False"
+    assert (out.model, out.model_name, out.effort) == ("gemini-4-neon", "Gemini Neon", "high")
     caps = json.loads(log.read_text(encoding="utf-8"))
     assert not (caps["fs"] and (caps["fs"]["read_text_file"] or caps["fs"]["write_text_file"]))
     assert not caps["terminal"]
@@ -269,7 +270,9 @@ def test_antigravity_acp_isolation_models_and_repair(tmp_path, monkeypatch):
     # Rate limit on Neon retries and falls back to Helium
     monkeypatch.setenv("FAKE_ACP_MODE", "rate_limit_fallback")
     monkeypatch.setattr(antigravity.time, "sleep", lambda s: None)
-    assert "model=gemini-4-helium;" in antigravity.ask_antigravity(q_strong)["code"]
+    fallback = antigravity.ask_antigravity(q_strong)
+    assert "model=gemini-4-helium;" in fallback["code"]
+    assert fallback.model_name == "Gemini Helium"  # the record names the model that wrote it, not the first choice
 
     # Non-end_turn stop_reason & auth_required raise clear errors
     monkeypatch.setenv("FAKE_ACP_MODE", "refusal")

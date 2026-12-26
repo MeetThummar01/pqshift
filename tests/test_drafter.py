@@ -1,4 +1,5 @@
 import json
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -81,7 +82,8 @@ def fake_api(monkeypatch):
 def test_the_api_request_and_reply(fake_api):
     fake_api |= {"text": json.dumps(reply("x = 1")), "stop": "end_turn"}
     q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, "claude-opus-5-6")
-    assert claude.ask_api(q)["code"] == "x = 1"
+    out = claude.ask_api(q)
+    assert out["code"] == "x = 1" and (out.model, out.effort) == ("claude-opus-5-6", "high")
     body = fake_api["body"]
     assert body["model"] == "claude-opus-5-6"
     assert body["output_config"]["format"]["schema"] == drafter.SCHEMA
@@ -94,3 +96,14 @@ def test_unusable_api_replies_become_clear_errors(fake_api, text, stop):
     q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, "claude-opus-5-6")
     with pytest.raises((claude.ClaudeError, drafter.DraftError)):
         drafter._validate(claude.ask_api(q))
+
+
+def test_claude_code_names_the_model_that_wrote_the_answer(monkeypatch):
+    usage = {"claude-haiku-5-5": {"outputTokens": 12}, "claude-opus-5-6": {"outputTokens": 900}}
+    printed = {"structured_output": reply("x = 1"), "modelUsage": usage}
+    monkeypatch.setattr(claude.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(printed), ""))
+    out = claude.ask_claude_code(claude.Question("sys", "Rewrite this", drafter.SCHEMA))
+    assert out["code"] == "x = 1" and out.model == "claude-opus-5-6"
+    # An alias such as "opus" isn't in the report, so take the model that wrote the most
+    assert claude._model_used(usage, "opus") == "claude-opus-5-6"
+    assert claude._model_used(None, "claude-opus-5-6") == ""  # never guess

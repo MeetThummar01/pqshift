@@ -257,6 +257,7 @@ def _draft(space: Workspace, args) -> int:
             failed.append(path)
             continue
         print(f"\n{record['path']}")
+        print(f"Written by: {review.written_by(record)}")
         _print_checks(record)
         print(f"Draft {record['id']} is {record['status']}. Read it with: pqshift show {args.target} {record['id']}")
         if record["status"] == review.READY:
@@ -271,6 +272,7 @@ def _draft(space: Workspace, args) -> int:
 def _migrate_draft(space: Workspace, args) -> int:
     record = space.migrate_draft(args.file, _say)
     print(f"\n{record['path']}")
+    print(f"Written by: {review.written_by(record)}")
     _print_checks(record)
     print(f"Draft {record['id']} is {record['status']}. Read it with: pqshift show {args.target} {record['id']}")
     return 0 if record["status"] == review.READY else 1
@@ -278,6 +280,7 @@ def _migrate_draft(space: Workspace, args) -> int:
 
 def _show(record: dict) -> None:
     print(review.diff(record))
+    print(f"\nWritten by: {review.written_by(record)}")
     print(f"\n{record['summary']}")
     for title, key in (("Look closely at", "look_closely_at"), ("Before release", "before_release")):
         if record[key]:

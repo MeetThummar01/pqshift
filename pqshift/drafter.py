@@ -126,6 +126,9 @@ class Draft:
     source: str
     failures: list[str] = field(default_factory=list)
     edits: tuple[Edit, ...] = ()
+    model: str = ""
+    model_name: str = ""
+    effort: str = ""
 
     @property
     def passed(self) -> bool:
@@ -144,6 +147,11 @@ def _validate(reply) -> dict:
     if not valid:
         raise DraftError("The AI reply was missing part of the draft.")
     return reply
+
+
+def written_by(reply: dict) -> dict[str, str]:
+    """The model behind a reply, as fields for a Draft. Empty when the provider didn't say."""
+    return {key: getattr(reply, key, "") for key in ("model", "model_name", "effort")}
 
 
 def _apply_edits(shown: dict[str, str], wanted: list[dict]) -> tuple[Edit, ...]:
@@ -298,6 +306,7 @@ def write_draft(
             edits, results = (), [Check("The build file edits fit", False, str(error))]
         draft = Draft(
             code, reply["summary"], reply["look_closely_at"], reply["before_release"], results, attempt, source_name, failures, edits,
+            **written_by(reply),
         )
         if draft.passed:
             break

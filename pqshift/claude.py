@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from pqshift.ai import AIError, Ask, Question, choose as _choose
+from pqshift.ai import AIError, Ask, Question, Reply, choose as _choose
 
 
 ClaudeError = AIError
@@ -66,9 +66,19 @@ def ask_api(question: Question) -> dict:
         raise ClaudeError(f"Claude stopped without a usable answer: {reply.stop_reason}.")
     text = next((b.text for b in reversed(reply.content) if b.type == "text"), "")
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        return Reply(json.loads(text), reply.model, effort=question.effort)
+    except (TypeError, ValueError):
         raise ClaudeError("Claude's reply was not valid JSON.") from None
+
+
+def _model_used(usage, asked: str) -> str:
+    """Claude Code also runs small side tasks on other models, so find the one that wrote the answer."""
+    if not isinstance(usage, dict) or not usage:
+        return ""
+    if asked in usage:
+        return asked
+    written = {name: use.get("outputTokens", 0) for name, use in usage.items() if isinstance(use, dict)}
+    return max(written, key=written.get, default="")
 
 
 def ask_claude_code(question: Question) -> dict:
@@ -97,7 +107,7 @@ def ask_claude_code(question: Question) -> dict:
     if not isinstance(reply, dict) or reply.get("is_error") or "structured_output" not in reply:
         detail = reply.get("result") or reply.get("subtype") if isinstance(reply, dict) else "unexpected JSON shape"
         raise ClaudeError(f"The Claude CLI failed: {detail}")
-    return reply["structured_output"]
+    return Reply(reply["structured_output"], _model_used(reply.get("modelUsage"), _model_for(question)), effort=question.effort)
 
 
 def choose(name: str = "auto") -> tuple[str, Ask | None]:

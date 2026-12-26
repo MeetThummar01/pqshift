@@ -303,6 +303,7 @@ def draft_migration(
             source_name,
             failures,
             (),
+            **drafter.written_by(reply),
         )
         if draft.passed:
             break

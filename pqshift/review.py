@@ -52,6 +52,13 @@ def fingerprint(record: dict) -> str:
     return digest(record["after"] + json.dumps(edits, sort_keys=True) if edits else record["after"])
 
 
+def written_by(record: dict) -> str:
+    """Who wrote a draft, in one line. Works on drafts and on log entries."""
+    model = record.get("model_name") or record.get("model") or "model not recorded"
+    effort = f"{record['effort']} effort" if record.get("effort") else ""
+    return " · ".join(filter(None, (record.get("source", ""), model, effort)))
+
+
 def read_source(project: Project, path: str) -> str:
     """Read a source file exactly as stored, including its line endings."""
     file = (project.root / path).resolve()
@@ -117,6 +124,9 @@ class Reviews:
             "attempts": draft.attempts,
             "failures": draft.failures,
             "source": draft.source,
+            "model": draft.model,
+            "model_name": draft.model_name,
+            "effort": draft.effort,
         }
         record["after_sha256"] = fingerprint(record)
         with _lock, _file_lock(self.log_path.with_suffix(".lock")):
@@ -332,6 +342,7 @@ class Reviews:
             entry = {
                 "time": _now(), "event": event, "by": by, "path": record["path"], "draft": record["id"],
                 "before_sha256": digest(record["before"]), "after_sha256": record["after_sha256"],
+                "source": record.get("source", ""), "model": record.get("model", ""), "effort": record.get("effort", ""),
                 **extra, "previous": digest(lines[-1]) if lines else "",
             }
             if signing_key is not None:

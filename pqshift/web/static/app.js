@@ -327,7 +327,7 @@ function draftSection(item) {
     return [...out, h("p", { style: "margin-bottom:12px" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
   }
 
-  out.push(h("p", {}, draft.summary));
+  out.push(h("p", {}, draft.summary), h("p", { className: "soft", style: "margin-top:8px" }, `Written by ${draft.written_by}`));
   for (const [title, lines] of [["Look closely at", draft.look_closely_at], ["Before release", draft.before_release]]) {
     if (lines.length) out.push(h("h3", {}, title), h("ul", {}, lines.map((l) => h("li", {}, l))));
   }
@@ -453,6 +453,7 @@ function renderLog() {
       h("td", {}, e.event),
       h("td", {}, e.path),
       h("td", {}, e.by),
+      h("td", { className: "soft" }, e.model || ""),
       h("td", { className: cls }, label),
       h("td", {}, e.reason || ""));
   }));
