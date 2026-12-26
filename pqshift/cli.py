@@ -164,7 +164,13 @@ def _scan(space: Workspace, args) -> int:
     for item in ranked:
         band = "Upgraded" if item.site.legacy_only else item.band
         print(f"{item.score:>3}  {band:<9} {item.site.path}")
-        print(f"               {item.asset.data}. {'' if item.site.legacy_only else item.site.step}")
+        if item.site.legacy_only:
+            next_step = ""
+        elif item.site.review_note:
+            next_step = f"{item.site.review_note}. {item.site.step}"
+        else:
+            next_step = item.site.step
+        print(f"               {item.asset.data}. {next_step}")
     for reason, paths in plan.groups(report.waiting):
         print(f"\nWaiting for others, {len(paths)} files such as {paths[0]}\n               {reason}")
     if report.leave:

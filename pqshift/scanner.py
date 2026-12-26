@@ -65,6 +65,7 @@ class Site:
     reason: str = ""  # who has to move first, when it isn't this project
     step: str = ""
     connection: bool = False
+    review_note: str = ""
 
     @property
     def harvestable(self) -> bool:
