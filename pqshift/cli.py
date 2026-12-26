@@ -9,7 +9,7 @@ from pathlib import Path
 from pqshift import antigravity, plan, review, target
 from pqshift.workspace import ERRORS, Workspace
 
-COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login")
+COMMANDS = ("web", "scan", "plan", "draft", "migrate-draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login")
 AI = ["auto", "antigravity", "agy", "api", "claude-code", "off"]
 
 
@@ -81,6 +81,9 @@ def _parser() -> argparse.ArgumentParser:
     draft.add_argument("--top", type=int, default=0, metavar="N", help="draft the N most urgent files")
     draft.add_argument("--run-tests", action=argparse.BooleanOptionalAction, default=None, help="run (or skip) the project's tests, which runs its code on this computer")
     add_ai(draft)
+    mig = add("migrate-draft", "draft a standalone migration script for stored legacy records")
+    mig.add_argument("--file", required=True, dest="file", help="upgraded file from the scan, such as bank/card_vault.py")
+    add_ai(mig)
     for name, text in (("show", "print a draft's diff and checks"), ("approve", "apply a draft"), ("reject", "turn a draft down")):
         command = add(name, text)
         command.add_argument("draft_id")
@@ -119,9 +122,9 @@ def _run(args) -> int:
         no_browser = args.no_browser or os.environ.get("PQSHIFT_NO_BROWSER") == "1"
         serve(args.target, args.port, args.ai, open_browser=not no_browser, model=args.model, host=args.host)
         return 0
-    if args.command in ("scan", "plan", "draft"):
+    if args.command in ("scan", "plan", "draft", "migrate-draft"):
         space = Workspace(args.target, args.ai, getattr(args, "run_tests", None), _say, model=args.model)
-        return {"scan": _scan, "plan": _plan, "draft": _draft}[args.command](space, args)
+        return {"scan": _scan, "plan": _plan, "draft": _draft, "migrate-draft": _migrate_draft}[args.command](space, args)
     if args.command == "diff":
         patch = target.diff_project(args.target)
         print(patch, end="" if patch.endswith("\n") or not patch else "\n")
@@ -205,6 +208,14 @@ def _draft(space: Workspace, args) -> int:
     if len(files) > 1:
         print(f"\nFinished {len(files)} files: {len(saved)} ready, {len(failed)} failed or errored.")
     return 1 if failed else 0
+
+
+def _migrate_draft(space: Workspace, args) -> int:
+    record = space.migrate_draft(args.file, _say)
+    print(f"\n{record['path']}")
+    _print_checks(record)
+    print(f"Draft {record['id']} is {record['status']}. Read it with: pqshift show {args.target} {record['id']}")
+    return 0 if record["status"] == review.READY else 1
 
 
 def _show(record: dict) -> None:

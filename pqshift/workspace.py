@@ -4,7 +4,7 @@ import os
 import threading
 from collections.abc import Callable
 
-from pqshift import ai as ai_mod, checks, drafter, plan, ranking, review, scanner, target, triage
+from pqshift import ai as ai_mod, checks, drafter, migrate, plan, ranking, review, scanner, target, triage
 
 ERRORS = (
     target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, target.config.ConfigError,
@@ -100,6 +100,34 @@ class Workspace:
         reason = last["reason"] if last and last["status"] == review.REJECTED else ""
         result = drafter.write_draft(project, site, before, ask, ai_name, reason, progress, model=model)
         return self.reviews.save(site, before, result)
+
+    def migrate_draft(self, path: str, progress: Progress = quiet) -> dict:
+        """Draft a standalone migration script for an already-upgraded stored-data Python file."""
+        path = path.replace("\\", "/")
+        with self._lock:
+            ask, status, ai_name, model = self.ask, self.ai_status, self.ai_name, self.model
+            found = next((s for s in (*self.report.sites, *self.report.waiting, *self.report.leave) if s.path == path), None)
+        if not ask:
+            if status.installed and not status.logged_in:
+                raise ai_mod.AuthRequiredError(status.message or "Sign in with Google (`pqshift login`) to draft migrations.")
+            raise ai_mod.AIError(status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
+        if found is None:
+            raise review.ReviewError(f"The scan found no legacy readers in {path}.")
+        if not found.legacy_only:
+            raise review.ReviewError(f"{path} must be upgraded with legacy readers before drafting a migration script.")
+        if not path.endswith(".py"):
+            raise review.ReviewError("Migration script drafting currently supports Python files only.")
+        asset = self.project.asset(path)
+        if not asset.declared or not asset.stored:
+            raise review.ReviewError(f"{path} must be declared with stored = true in pqshift.toml.")
+        source = review.read_source(self.project, path)
+        script_path = migrate.script_relpath(path)
+        dest = self.project.state_dir / script_path
+        before = dest.read_bytes().decode("utf-8") if dest.exists() else ""
+        last = self.reviews.latest(script_path)
+        reason = last["reason"] if last and last["status"] == review.REJECTED else ""
+        result = migrate.draft_migration(self.project, found, source, ask, ai_name, reason, progress, model=model)
+        return self.reviews.save(found, before, result, kind="migration", source_path=path)
 
     def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
         with self._lock:
