@@ -210,7 +210,7 @@ def create_app(
             cache_key = (
                 id(now),
                 now.reviews.cache_stamp(),
-                tuple((s.path, s.legacy_only, s.step, s.action, s.draftable, s.reason, len(s.findings), tuple(s.algorithms)) for s in now.report.sites),
+                tuple((s.path, s.legacy_only, s.step, s.review_note, s.action, s.draftable, s.reason, len(s.findings), tuple(s.algorithms)) for s in now.report.sites),
                 (len(now.report.waiting), len(now.report.leave), len(now.report.done), len(now.report.other)),
                 tuple(sorted(now.project.assets.keys())),
                 tuple(sorted((k, v.data, v.sensitivity, v.protect_years, v.exposure, v.stored, v.owner, v.source) for k, v in now.project.guesses.items())),
@@ -233,7 +233,7 @@ def create_app(
                 listed.add(item.site.path)
                 items.append(_item(now, item, latest_map.get(item.site.path)))
             for record in latest_map.values():
-                if record["status"] == review.APPROVED and record["path"] not in listed:
+                if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
                     items.append(_clean_item(now, record))
             entries, intact = now.reviews.history()
             resp = jsonify(
@@ -615,9 +615,11 @@ def _draft_view(record: dict | None) -> dict | None:
 
 def _item(space: Workspace, item: ranking.Ranked, latest: dict | None) -> dict:
     site, asset = item.site, item.asset
+    display_step = f"{site.review_note}. {site.step}" if site.review_note else site.step
     return {
         "path": site.path, "score": item.score, "band": "Upgraded" if site.legacy_only else item.band,
-        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": site.step, "action": site.action,
+        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": display_step,
+        "review_note": site.review_note, "action": site.action,
         "draftable": site.draftable, "upgraded": site.legacy_only, "tests": space.test_command(site.path) if site.draftable else "",
         "parts": [vars(part) for part in item.parts],
         "findings": [{"file": f.file, "line": f.line, "message": f.message, "snippet": f.snippet} for f in site.findings[:40]],

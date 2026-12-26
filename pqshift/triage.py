@@ -22,6 +22,7 @@ PARALLEL = 4
 MAX_FILES = 120  # the rest keep a guess from their name
 EXCERPT = 6000
 ACTIONS = {"fix_in_code": rules.FIX, "change_a_setting": rules.SETTING, "wait_for_others": rules.WAIT, "no_change_needed": rules.NONE}
+_SERIOUS_SEVERITIES = {"critical", "high"}
 
 SCHEMA = {
     "type": "object",
@@ -212,14 +213,80 @@ def _valid(entry) -> bool:
     )
 
 
+def _has_serious_finding(site: Site) -> bool:
+    return any(finding.severity in _SERIOUS_SEVERITIES for finding in site.findings)
+
+
 def _apply(project: Project, report: Report, site: Site, entry: dict) -> None:
     clean = {k: entry[k].strip().rstrip(".") for k in ("protects", "waiting_on")}
+    proposed_action = ACTIONS[entry["action"]]
+    serious = _has_serious_finding(site)
+    guess = project.guesses.get(site.path) or _guess(site)
+    site.step = site.step or default_step(site, project)
+
+    # Serious findings cannot be dismissed or hidden by untrusted code comments.
+    if serious and proposed_action in (rules.WAIT, rules.NONE) and site.action != rules.WAIT:
+        if proposed_action == rules.NONE:
+            site.review_note = "AI suggested no change, please confirm"
+        else:
+            who = re.sub(r"[()]+", "", " ".join(clean["waiting_on"].split()))[:120].strip()
+            site.review_note = f"AI suggested waiting ({who}), please confirm" if who else "AI suggested waiting, please confirm"
+        if guess is not None:
+            project.guesses[site.path] = Asset(
+                site.path, guess.data, guess.sensitivity, guess.protect_years, guess.exposure,
+                guess.stored, guess.owner, source=f"{guess.source or 'guessed'}; {site.review_note}",
+            )
+        return
+
+    sensitivity = entry["sensitivity"]
+    protect_years = entry["protect_years"]
+    exposure = entry["exposure"]
+    stored = entry["stored"]
+    sensitivity_lowered = False
+    risk_floored = False
+
+    if serious:
+        min_sens = SENSITIVITIES.index(guess.sensitivity) if guess else SENSITIVITIES.index("confidential")
+        if SENSITIVITIES.index(sensitivity) > min_sens:
+            sensitivity = SENSITIVITIES[min_sens]
+            sensitivity_lowered = True
+        if guess is not None:
+            if EXPOSURES.index(exposure) > EXPOSURES.index(guess.exposure):
+                exposure = guess.exposure
+                risk_floored = True
+            if protect_years < guess.protect_years:
+                protect_years = guess.protect_years
+                risk_floored = True
+            if guess.stored and not stored:
+                stored = True
+                risk_floored = True
+        else:
+            if not stored:
+                stored = True
+                risk_floored = True
+            if site.harvestable:
+                if EXPOSURES.index(exposure) > EXPOSURES.index("partner"):
+                    exposure = "partner"
+                    risk_floored = True
+                if protect_years < 10:
+                    protect_years = 10
+                    risk_floored = True
+
+    if sensitivity_lowered:
+        site.review_note = f"AI lowered sensitivity to {entry['sensitivity']}, please confirm"
+    elif risk_floored:
+        site.review_note = "AI risk rating floored, please confirm"
+    else:
+        site.review_note = ""
+
+    source = f"according to AI ({site.review_note})" if site.review_note else "according to AI"
     project.guesses[site.path] = Asset(
-        site.path, clean["protects"] or site.path, entry["sensitivity"], entry["protect_years"], entry["exposure"],
-        entry["stored"], "Unassigned", source="according to AI",
+        site.path, clean["protects"] or site.path, sensitivity, protect_years, exposure,
+        stored, "Unassigned", source=source,
     )
-    site.step = entry["step"].strip() or site.step
-    site.action = ACTIONS[entry["action"]]
+    if not site.review_note:
+        site.step = entry["step"].strip() or site.step
+    site.action = proposed_action
     if site.action in (rules.WAIT, rules.NONE):
         report.sites.remove(site)
         site.draftable = False

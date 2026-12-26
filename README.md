@@ -27,7 +27,20 @@ You can also click **Set up and Sign in with Google** inside the web review page
 Run pqshift inside an isolated, read-only container with `qscan`, Node 24, and the Linux Antigravity CLI pre-installed:
 
 ```
+docker compose up --build
+```
+
+Without `PQSHIFT_WORKSPACE`, the container seeds an isolated copy of `sample_bank` inside a container-only `/workspace` volume so nothing on your host changes. Point at a real host repository when ready:
+
+```
 PQSHIFT_WORKSPACE=/path/to/repo docker compose up --build
+```
+
+For completely ephemeral testing with memory-only `/data` and `/workspace` storage, or to run the full `pytest` suite completely inside Docker:
+
+```
+docker compose --profile sandbox run --rm --service-ports sandbox
+docker compose --profile test run --rm test
 ```
 
 Open `http://127.0.0.1:8420`, click **Sign in with Google**, follow the Google sign-in link in your desktop browser, and paste the authorization code or callback URL back into the page. The `pqshift-data` volume preserves Google credentials, cloned GitHub repositories, and logs across container rebuilds. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`.
@@ -55,6 +68,7 @@ uv run pqshift login
 uv run pqshift scan <target>
 uv run pqshift plan <target> -o plan.md
 uv run pqshift draft <target> --top 3 --run-tests
+uv run pqshift migrate-draft <target> --file <path>
 uv run pqshift show <target> <draft-id>
 uv run pqshift approve <target> <draft-id> --by "Your name"
 uv run pqshift reject <target> <draft-id> --by "Your name" --reason "Why"
@@ -93,7 +107,7 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 
 ## Limits to know before running on real bank code
 
-- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data.
+- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data. For already-upgraded Python files with `stored = true` in `pqshift.toml`, `pqshift migrate-draft <target> --file <path>` asks AI to draft a standalone migration script, runs static safety checks, and writes approved scripts under `<state>/migrations/` (never into your project source tree). pqshift never reads, writes, or runs migrations against your real stored data; you run the approved script yourself, starting with its default dry run.
 - **Single-file drafting.** pqshift edits one source file plus build files per draft. Coupled files that share typed classical keys across modules still need coordinated changes noted in `before_release`.
 - **Checks are not a sandbox.** Enabling `--run-tests` runs the target project's test suite and AI-written code on your machine. Run untrusted repositories inside an isolated VM or container.
 - **Code goes to your AI provider.** Target files and related project files are sent to Google Antigravity or Anthropic unless you pass `--ai off`.
@@ -104,6 +118,13 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 ```
 uv run pytest
 uv run --directory sample_bank --project .. python -m pytest
+```
+
+To print scanner precision, recall, and role accuracy across the 44 labelled samples in `tests/accuracy/`:
+
+```
+uv run python tests/accuracy/run.py
+uv run pytest tests/test_accuracy.py
 ```
 
 ## Keys in the test data
