@@ -5,12 +5,13 @@ import secrets
 import signal
 import threading
 import webbrowser
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import ai as ai_mod, antigravity, plan, ranking, review, target
+from pqshift import ai as ai_mod, antigravity, milestones, plan, ranking, review, target
 from pqshift.workspace import ERRORS, Workspace
 
 WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
@@ -207,11 +208,14 @@ def create_app(
         if now is None:
             return jsonify(
                 project=None, opening=opening_snap, ai=ai_info, ai_setup=setup_snap, ai_login=login_snap,
-                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True,
+                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True, milestones=None,
             )
         with now._lock:
             cache_key = (
                 id(now),
+                date.today().isoformat(),
+                now.project.milestones,
+                now.project.policy.migration_years,
                 now.reviews.cache_stamp(),
                 tuple((s.path, s.legacy_only, s.step, s.review_note, s.action, s.draftable, s.reason, len(s.findings), tuple(s.algorithms)) for s in now.report.sites),
                 (len(now.report.waiting), len(now.report.leave), len(now.report.done), len(now.report.other)),
@@ -230,6 +234,7 @@ def create_app(
             with lock:
                 if state_cache["key"] == cache_key and state_cache["body"] is not None:
                     return app.response_class(state_cache["body"], mimetype="application/json")
+            project = now.project
             ranked = now.ranked
             headline = plan.headline(ranked, now.report)
             aside = _aside(now)
@@ -249,12 +254,18 @@ def create_app(
         for record in latest_map.values():
             if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
                 items.append(_clean_item(now, record))
+        approved_paths = {
+            path
+            for path, rec in latest_map.items()
+            if rec["status"] == review.APPROVED and rec.get("kind", "upgrade") != "migration"
+        }
+        ms = milestones.evaluate(project, ranked, approved_paths=approved_paths)
         entries, intact = reviews.history()
         resp = jsonify(
             project=project_name, headline=headline, note=note, opening=opening_snap,
             ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
             can_draft=can_draft, run_tests=run_tests, items=items, aside=aside,
-            log=entries[::-1], log_intact=intact, jobs=jobs_snap,
+            log=entries[::-1], log_intact=intact, jobs=jobs_snap, milestones=ms,
         )
         with lock:
             state_cache["key"] = cache_key

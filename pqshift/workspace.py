@@ -3,8 +3,9 @@
 import os
 import threading
 from collections.abc import Callable
+from datetime import date
 
-from pqshift import ai as ai_mod, checks, drafter, migrate, plan, ranking, review, scanner, target, triage
+from pqshift import ai as ai_mod, checks, drafter, migrate, milestones, plan, ranking, review, scanner, target, triage
 
 ERRORS = (
     target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, target.config.ConfigError,
@@ -67,9 +68,21 @@ class Workspace:
         with self._lock:
             return ranking.rank(self.project, self.report.sites)
 
+    def approved_paths(self) -> set[str]:
+        with self._lock:
+            return {
+                path
+                for path, record in self.reviews.latest_by_path().items()
+                if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration"
+            }
+
+    def milestones(self, today: date | None = None) -> dict:
+        with self._lock:
+            return milestones.evaluate(self.project, self.ranked, approved_paths=self.approved_paths(), today=today)
+
     def plan(self) -> str:
         with self._lock:
-            return plan.write(self.project, self.ranked, self.report, self.note)
+            return plan.write(self.project, self.ranked, self.report, self.note, approved_paths=self.approved_paths())
 
     def site(self, path: str) -> scanner.Site:
         """Return the scanned file at this path, if a draft makes sense for it."""

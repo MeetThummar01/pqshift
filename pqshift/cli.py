@@ -187,6 +187,14 @@ def _scan(space: Workspace, args) -> int:
         print(f"\nWaiting for others, {len(paths)} files such as {paths[0]}\n               {reason}")
     if report.leave:
         print(f"\nNo change needed in {len(report.leave)} files, according to AI.")
+    ms = space.milestones()
+    print(f"\n{ms['notice']}")
+    for item in ms["items"]:
+        print(
+            f"  {item['label']:<22} {item['deadline']}  "
+            f"{item['upgraded']}/{item['total']} upgraded, {item['remaining']} left, "
+            f"{item['days_left']} days left  [{item['status']}]"
+        )
     if space.note:
         print(f"\n{space.note}")
     fail_on = getattr(args, "fail_on", "")

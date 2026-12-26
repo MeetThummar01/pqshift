@@ -83,4 +83,9 @@ a { color: var(--accent); }
 .check { display: flex; gap: 8px; align-items: baseline; font-size: 15px; color: var(--ink); margin: 0 0 14px; max-width: 76ch; flex: none; }
 .check input { width: auto; }
 [hidden] { display: none !important; }
-@media (max-width: 860px) { .headline { padding: 16px 16px 0; } #open { flex: 1 1 100%; } #queue { max-height: 50vh; } }
+.milestones { margin: 14px 24px 0; padding: 12px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.milestone-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 10px; }
+.milestone-card { padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); }
+.milestone-head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; margin-bottom: 4px; }
+.milestone-status { font-weight: 600; font-size: 13px; white-space: nowrap; }
+@media (max-width: 860px) { .headline { padding: 16px 16px 0; } .milestones { margin: 12px 16px 0; } #open { flex: 1 1 100%; } #queue { max-height: 50vh; } }

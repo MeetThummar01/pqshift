@@ -8,7 +8,9 @@ import hashlib
 import os
 import tomllib
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from pathlib import Path
+import re
 
 SENSITIVITIES = ("restricted", "confidential", "internal", "public")
 EXPOSURES = ("external", "partner", "internal")
@@ -42,6 +44,12 @@ class Policy:
 
 
 @dataclass(frozen=True)
+class Milestones:
+    priority_deadline: date = date(2028, 12, 31)
+    final_deadline: date = date(2029, 12, 31)
+
+
+@dataclass(frozen=True)
 class Project:
     root: Path
     source: tuple[str, ...]
@@ -52,6 +60,7 @@ class Project:
     state: Path | None = None
     run_tests: bool = False  # off until a person agrees to run this project's code
     guesses: dict[str, Asset] = field(default_factory=dict)
+    milestones: Milestones = field(default_factory=Milestones)
 
     @property
     def state_dir(self) -> Path:
@@ -78,6 +87,17 @@ def _one_of(value, allowed, where: str):
     if value not in allowed:
         raise ConfigError(f"{where} is {value!r}. Use one of: {', '.join(allowed)}.")
     return value
+
+
+def _iso_date(value, where: str) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ConfigError(f"{where} must be an ISO date (YYYY-MM-DD).")
 
 
 def _asset(entry: dict) -> Asset:
@@ -147,6 +167,24 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         raise ConfigError("policy.quantum_year must be a valid year.")
     if type(policy.migration_years) is not int or policy.migration_years < 0:
         raise ConfigError("policy.migration_years must be a whole number, 0 or more.")
+    raw_milestones = raw.get("milestones", {})
+    if not isinstance(raw_milestones, dict):
+        raise ConfigError("[milestones] must be a table.")
+    unknown_milestones = set(raw_milestones) - {"priority_deadline", "final_deadline"}
+    if unknown_milestones:
+        raise ConfigError(f"Unknown setting in [milestones]: {', '.join(sorted(unknown_milestones))}.")
+    milestones = Milestones(
+        priority_deadline=_iso_date(
+            raw_milestones.get("priority_deadline", Milestones.priority_deadline),
+            "milestones.priority_deadline",
+        ),
+        final_deadline=_iso_date(
+            raw_milestones.get("final_deadline", Milestones.final_deadline),
+            "milestones.final_deadline",
+        ),
+    )
+    if milestones.priority_deadline > milestones.final_deadline:
+        raise ConfigError("milestones.priority_deadline must be on or before milestones.final_deadline.")
     raw_assets = raw.get("asset", [])
     if not isinstance(raw_assets, list) or not all(isinstance(entry, dict) for entry in raw_assets):
         raise ConfigError("[[asset]] entries must be tables.")
@@ -160,4 +198,5 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         name=name or root.name,
         state=state,
         run_tests=run_tests,
+        milestones=milestones,
     )
