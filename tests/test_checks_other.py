@@ -139,3 +139,41 @@ def test_check_setting_still_scans_for_remaining_classical_directives(monkeypatc
     )
     res = checks_other.check_setting(site, before, after_partial)
     assert not res.passed and "Legacy TLSv1.0 remains" in res.detail
+
+
+def test_checks_other_count_based_safety_multiline_comments_and_compose(monkeypatch):
+    # Existing unsafe block does not allow adding a second unsafe block
+    rust_before = "pub fn a() {\n    unsafe { }\n}\n"
+    rust_after = "pub fn a() {\n    unsafe { }\n    unsafe { }\n}\n"
+    assert not checks_other.check_safe("lib.rs", rust_before, rust_after).passed
+
+    # Multi-line comment inside C legacy function does not hide CREATES or break check_replacement
+    c_site = Site("sign.c", [], ["Ed25519"], ["signature"])
+    c_code = "void legacy_sign() {\n    /* comment\n    RSA_public_encrypt();\n    */\n}\nvoid sign_new() { ML_DSA_sign(); }\n"
+    assert checks_other.check_replacement(c_site, c_code).passed
+
+    # C function with opening brace on signature line is still tracked by check_interface
+    c_before = "int seal_data(const char *in) {\n    return 0;\n}\n"
+    c_after = "int seal_data(const char *in, int flags) {\n    return 0;\n}\n"
+    assert not checks_other.check_interface("seal.c", c_before, c_after).passed
+
+    # Build file checks reject npm install/prepare scripts and Cargo ssh/path/git+ sources
+    for bad_edit in (
+        Edit("package.json", '{"dependencies": {}}\n', '{"scripts": {"install": "node pwn.js"}, "dependencies": {"ml-kem": "1.0"}}\n'),
+        Edit("package.json", '{"dependencies": {}}\n', '{"dependencies": {"my-openssl": "github:evil/pkg"}}\n'),
+        Edit("Cargo.toml", '[dependencies]\n', '[dependencies]\nml-kem = { path = "/tmp/evil" }\n'),
+    ):
+        assert not checks_other.check_build_files([bad_edit]).passed
+
+    # Multi-service compose file fails check_setting if an OLD service merely turns into CHECK
+    compose_site = Site(
+        "compose.yaml",
+        [Finding("compose.yaml", 3, "runtime-python", "TLS", "key-exchange", "medium", "old", "")],
+        ["TLS"],
+        ["key agreement"],
+        connection=True,
+    )
+    compose_before = "services:\n  api:\n    image: python:3.8-slim\n  web:\n    image: node:24-slim\n"
+    compose_bad = "services:\n  api:\n    image: python:3.12-slim\n  web:\n    image: node:24-slim\n"
+    monkeypatch.setattr(checks_other, "scan_text", lambda path, text: [])
+    assert not checks_other.check_setting(compose_site, compose_before, compose_bad).passed

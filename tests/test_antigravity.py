@@ -164,6 +164,14 @@ if __name__ == "__main__":
 '''
 
 
+@pytest.fixture(autouse=True)
+def _isolate_claude_fallback(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    orig_which = ai.shutil.which
+    monkeypatch.setattr(ai.shutil, "which", lambda cmd: None if cmd == "claude" else orig_which(cmd))
+
+
 def _install_fake_agy(tmp_path: Path, monkeypatch, mode: str = "ok") -> Path:
     agent = tmp_path / "fake_agent.py"
     agent.write_text(FAKE_AGENT, encoding="utf-8")
@@ -197,6 +205,12 @@ def test_antigravity_probe_and_choose_states(tmp_path, monkeypatch):
     assert st2.installed and not st2.logged_in
     assert ai.choose("auto")[1] is None
 
+    # With ANTHROPIC_API_KEY set, --ai auto falls back to Claude when Antigravity is unauthenticated
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    label_fb, ask_fb = ai.choose("auto")
+    assert label_fb == "Claude API" and ask_fb is not None
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
     _install_fake_agy(tmp_path, monkeypatch, mode="ok")
     st3 = antigravity.probe()
     assert st3.installed and st3.logged_in and st3.account == "dev@bank.example"
@@ -207,6 +221,19 @@ def test_antigravity_probe_and_choose_states(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_ACP_UNSTABLE", "0")
     st4 = antigravity.probe()
     assert st4.installed and st4.logged_in and st4.account == ""
+
+
+def test_antigravity_extract_json_prose_and_browser_url_handling():
+    assert antigravity._extract_json('Here {not json} is the answer:\n```json\n{"a": 1}\n```') == {"a": 1}
+    assert antigravity._extract_json('Note {info} then {"b": 2}') == {"b": 2}
+
+    session = antigravity.LoginSession("agy", no_browser=False)
+    session._phase = "browser_waiting"
+    # A URL printed in browser mode without a stdin code prompt must not flip to awaiting_code
+    with session._lock:
+        cleaned = "Opening browser: https://accounts.google.com/o/oauth2/auth?x=1\nWaiting for callback...\n"
+        assert not (session.mode == "code" or antigravity.CODE_PROMPT.search(cleaned))
+    assert antigravity.CODE_PROMPT.search("Paste code: ") is not None
 
 
 def test_antigravity_acp_isolation_models_and_repair(tmp_path, monkeypatch):

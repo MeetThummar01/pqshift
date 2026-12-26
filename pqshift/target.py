@@ -81,16 +81,23 @@ def diff_project(target: str) -> str:
     return res.stdout
 
 
+def _safe_branch(branch: str) -> str:
+    if branch and (branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in branch)):
+        raise TargetError(f"Invalid branch name {branch!r}.")
+    return branch
+
+
 def reset_cached_repo(target: str) -> Path:
     """Discard approved edits in a cached GitHub clone and sync it back to upstream."""
     link = GITHUB.match(target.strip().strip('"'))
     if not link:
         raise TargetError("Reset only applies to cached GitHub links.")
     owner, repo, branch, _ = link.groups()
-    code = _repo_dir(owner, repo, branch or "") / "code"
+    branch = _safe_branch(branch or "")
+    code = _repo_dir(owner, repo, branch) / "code"
     if not (code / ".git").is_dir():
         raise TargetError(f"No cached copy found for {owner}/{repo}.")
-    args = ["-C", str(code), "fetch", "-q", "--depth", "1", "origin", branch or "HEAD"]
+    args = ["-C", str(code), "fetch", "-q", "--depth", "1", "origin", "--", branch or "HEAD"]
     if _git(*args, timeout=CLONE_TIMEOUT).returncode == 0:
         _git("-C", str(code), "reset", "-q", "--hard", "FETCH_HEAD")
     else:
@@ -115,12 +122,13 @@ def _git(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
 
 
 def _download(owner: str, repo: str, code: Path, progress, branch: str = "") -> None:
+    branch = _safe_branch(branch)
     if (code / ".git").is_dir():
         # Keep a copy that holds approved changes. Otherwise bring it up to date.
         status = _git("-C", str(code), "status", "--porcelain")
         if status.returncode == 0 and not status.stdout.strip():
             progress(f"Updating {owner}/{repo}")
-            if _git("-C", str(code), "fetch", "-q", "--depth", "1", "origin", branch or "HEAD", timeout=CLONE_TIMEOUT).returncode == 0:
+            if _git("-C", str(code), "fetch", "-q", "--depth", "1", "origin", "--", branch or "HEAD", timeout=CLONE_TIMEOUT).returncode == 0:
                 _git("-C", str(code), "reset", "-q", "--hard", "FETCH_HEAD")
         return
     progress(f"Downloading {owner}/{repo}")

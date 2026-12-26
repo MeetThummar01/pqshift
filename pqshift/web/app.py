@@ -19,7 +19,10 @@ WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
 def _host_name(raw: str) -> str:
     if not raw:
         return ""
-    parsed = urlsplit(f"//{raw.strip()}")
+    try:
+        parsed = urlsplit(f"//{raw.strip()}")
+    except ValueError:
+        return ""
     return (parsed.hostname or "").lower()
 
 
@@ -66,6 +69,7 @@ def create_app(
         "error": "",
     }
     active_login: dict[str, object] = {"session": None, "cancelled": False}
+    active_setup: dict[str, bool] = {"cancelled": False}
     ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
     lock = threading.RLock()
 
@@ -106,8 +110,8 @@ def create_app(
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is already running.")
-            if ai_setup["running"] or ai_login["running"]:
-                raise review.ReviewError("Antigravity setup or sign-in is in progress. Finish that first, then open a project.")
+            if ai_setup["running"] or ai_login["running"] or ai_triage["running"]:
+                raise review.ReviewError("Antigravity setup, sign-in, or triage is in progress. Finish that first, then open a project.")
             if any(job["running"] for job in jobs.values()):
                 raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
@@ -168,16 +172,18 @@ def create_app(
 
     @app.get("/")
     def page():
-        sample = str(target.SAMPLE) if target.SAMPLE.is_dir() else ""
         ws_dir = os.environ.get("PQSHIFT_WORKSPACE_ROOT", "").strip() or "/workspace"
         ws_path = Path(ws_dir)
+        in_docker = target.in_docker()
         workspace = ws_dir if ws_path.is_dir() and ws_path.resolve() != target.SAMPLE.resolve() else ""
+        hide_sample = in_docker and bool(workspace) and (ws_path / "bank" / "kyc.py").is_file()
+        sample = str(target.SAMPLE) if target.SAMPLE.is_dir() and not hide_sample else ""
         return render_template(
             "index.html",
             token=app.config["TOKEN"],
             sample=sample,
             workspace=workspace,
-            in_docker=target.in_docker(),
+            in_docker=in_docker,
         )
 
     @app.get("/favicon.ico")
@@ -202,11 +208,12 @@ def create_app(
         with now._lock:
             items, listed = [], set()
             ranked = now.ranked
+            latest_map = now.reviews.latest_by_path()
             for item in ranked:
                 listed.add(item.site.path)
-                items.append(_item(now, item, now.reviews.latest(item.site.path)))
-            for record in now.reviews.approved():
-                if record["path"] not in listed:
+                items.append(_item(now, item, latest_map.get(item.site.path)))
+            for record in latest_map.values():
+                if record["status"] == review.APPROVED and record["path"] not in listed:
                     items.append(_clean_item(now, record))
             entries, intact = now.reviews.history()
             return jsonify(
@@ -235,7 +242,7 @@ def create_app(
 
     @app.post("/api/ai/setup")
     def ai_setup_start():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         force = body.get("force", False)
         if type(force) is not bool:
             abort(400, "force must be true or false.")
@@ -244,6 +251,7 @@ def create_app(
                 raise review.ReviewError("Antigravity setup or sign-in is already in progress.")
             if opening["running"]:
                 raise review.ReviewError("A scan is running. Wait for it to finish.")
+            active_setup["cancelled"] = False
             ai_setup.update(running=True, phase="downloading", message="Checking Antigravity CLI...", error="")
             snap = dict(ai_setup)
         threading.Thread(target=_run_setup, args=(force,), daemon=True).start()
@@ -252,6 +260,8 @@ def create_app(
     def _run_setup(force: bool) -> None:
         def report_progress(message: str) -> None:
             with lock:
+                if active_setup["cancelled"]:
+                    return
                 ai_setup["message"] = message
                 low = message.lower()
                 if "verifying" in low:
@@ -260,30 +270,41 @@ def create_app(
                     ai_setup["phase"] = "extracting"
 
         try:
-            antigravity.install(progress=report_progress, force=force)
+            antigravity.install(progress=report_progress, force=force, cancel_check=lambda: active_setup["cancelled"])
+            if active_setup["cancelled"]:
+                return
             st = antigravity.probe()
             with lock:
+                if active_setup["cancelled"]:
+                    return
                 ai_cached["status"] = st
                 now = spaces.get("now")
             if now is not None:
                 now.bind_ai(st)
             with lock:
-                ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
+                if not active_setup["cancelled"]:
+                    ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
         except ERRORS as error:
             with lock:
-                ai_setup.update(running=False, phase="error", message=str(error), error=str(error))
+                if active_setup["cancelled"]:
+                    ai_setup.update(running=False, phase="cancelled", message="", error="")
+                else:
+                    ai_setup.update(running=False, phase="error", message=str(error), error=str(error))
         except Exception:
             app.logger.exception("Antigravity setup failed")
             with lock:
-                ai_setup.update(
-                    running=False, phase="error",
-                    message="Antigravity setup failed. Check the terminal for details.",
-                    error="Antigravity setup failed. Check the terminal for details.",
-                )
+                if active_setup["cancelled"]:
+                    ai_setup.update(running=False, phase="cancelled", message="", error="")
+                else:
+                    ai_setup.update(
+                        running=False, phase="error",
+                        message="Antigravity setup failed. Check the terminal for details.",
+                        error="Antigravity setup failed. Check the terminal for details.",
+                    )
 
     @app.post("/api/ai/login")
     def ai_login_start():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         no_browser = body.get("no_browser")
         auto_install = body.get("auto_install", True)
         if no_browser is not None and type(no_browser) is not bool:
@@ -349,7 +370,10 @@ def create_app(
                 with lock:
                     ai_login.update(phase="installing", message="Downloading Antigravity CLI...")
                     ai_setup.update(running=True, phase="downloading", message="Downloading Antigravity CLI...", error="")
-                exe = str(antigravity.install(progress=report_install, cancel_check=lambda: bool(active_login["cancelled"])))
+                exe = str(antigravity.install(
+                    progress=report_install,
+                    cancel_check=lambda: bool(active_login["cancelled"] or ai_login.get("login_id") != login_id),
+                ))
                 with lock:
                     ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
             if active_login["cancelled"]:
@@ -392,12 +416,14 @@ def create_app(
                         now.triage_ai()
                     except ERRORS as err:
                         with lock:
-                            ai_triage["error"] = str(err)
+                            if spaces.get("now") is now:
+                                ai_triage["error"] = str(err)
                     except Exception:
                         app.logger.exception("Post-login triage failed")
                     finally:
                         with lock:
-                            ai_triage["running"] = False
+                            if spaces.get("now") is now:
+                                ai_triage["running"] = False
 
                 threading.Thread(target=_run_triage, daemon=True).start()
         except ERRORS as error:
@@ -435,7 +461,7 @@ def create_app(
     @app.post("/api/ai/login/code")
     def ai_login_code():
         code = _field("code")
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         req_id = body.get("login_id", "")
         if req_id and not isinstance(req_id, str):
             abort(400, "login_id must be a string.")
@@ -451,7 +477,7 @@ def create_app(
 
     @app.post("/api/ai/login/cancel")
     def ai_login_cancel():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         req_id = body.get("login_id", "")
         if req_id and not isinstance(req_id, str):
             abort(400, "login_id must be a string.")
@@ -459,9 +485,10 @@ def create_app(
             if req_id and ai_login["login_id"] and req_id != ai_login["login_id"]:
                 raise review.ReviewError("No matching Google sign-in session is active.")
             active_login["cancelled"] = True
+            active_setup["cancelled"] = True
             session = active_login.get("session")
             active_login["session"] = None
-            ai_setup.update(running=False, error="")
+            ai_setup.update(running=False, phase="cancelled" if ai_setup["running"] else ai_setup["phase"], message="", error="")
             ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="Google sign-in cancelled.")
             snap = dict(ai_login)
         if session is not None:
@@ -485,7 +512,7 @@ def create_app(
     @app.post("/api/draft")
     def draft():
         path = _field("path")
-        allow = (request.get_json(silent=True) or {}).get("run_tests")
+        allow = _json_body().get("run_tests")
         if allow is not None and type(allow) is not bool:
             abort(400, "run_tests must be true or false.")
         now = space()
@@ -535,8 +562,17 @@ def create_app(
     return app
 
 
+def _json_body() -> dict:
+    raw = request.get_json(silent=True)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        abort(400, "JSON body must be an object.")
+    return raw
+
+
 def _field(name: str) -> str:
-    value = (request.get_json(silent=True) or {}).get(name)
+    value = _json_body().get(name)
     if not isinstance(value, str):
         abort(400, f"Missing {name}.")
     return value

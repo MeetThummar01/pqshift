@@ -21,7 +21,7 @@ from pqshift.scanner import ScanError, Site
 TEST_TIMEOUT = 600
 SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift", "target", ".gradle"}
 SAFE_IMPORTS = {"base64", "hashlib", "hmac", "json", "secrets", "struct", "typing", "collections", "dataclasses"}
-BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "globals", "vars"}
+BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "globals", "vars", "locals", "breakpoint"}
 PQC_CLASSES = {
     "ML-KEM-768": ("MLKEM768PrivateKey", "MLKEM768PublicKey"),
     "ML-KEM-1024": ("MLKEM1024PrivateKey", "MLKEM1024PublicKey"),
@@ -99,12 +99,33 @@ def check_safe(before: str, after: str) -> Check:
     old_tree, tree = ast.parse(before), ast.parse(after)
     allowed = _imports(old_tree)
     before_calls = {n.func.id for n in ast.walk(old_tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    before_banned = {
+        n.id for n in ast.walk(old_tree)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in BANNED_CALLS
+    }
     before_os_attrs = {
         n.attr for n in ast.walk(old_tree)
         if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "os"
     }
+    old_os_attr_parents = {
+        id(n.value) for n in ast.walk(old_tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+    }
+    before_os_bare = {
+        n.id for n in ast.walk(old_tree)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == "os" and id(n) not in old_os_attr_parents
+    }
     before_dunders = {n.attr for n in ast.walk(old_tree) if isinstance(n, ast.Attribute) and n.attr.startswith("__")}
     os_aliases = {"os"}
+    os_imported = "os" in (allowed | _imports(tree))
+    os_attr_parents = {
+        id(n.value) for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+    }
+    direct_banned_nodes = {
+        id(n.func) for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in BANNED_CALLS
+    }
     problems = []
     for module in sorted(_imports(tree) - allowed):
         if module == "os" or module.split(".")[0] in SAFE_IMPORTS | {"cryptography"}:
@@ -128,6 +149,16 @@ def check_safe(before: str, after: str) -> Check:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BANNED_CALLS:
             if node.func.id not in before_calls:
                 problems.append(f"calls {node.func.id}() on line {node.lineno}")
+        if (
+            isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            and node.id in BANNED_CALLS and node.id not in before_banned and id(node) not in direct_banned_nodes
+        ):
+            problems.append(f"references {node.id} on line {node.lineno}")
+        if (
+            os_imported and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            and node.id in os_aliases and id(node) not in os_attr_parents and node.id not in before_os_bare
+        ):
+            problems.append(f"aliases or passes {node.id} on line {node.lineno}")
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in os_aliases and node.attr != "urandom":
             if node.attr not in before_os_attrs:
                 problems.append(f"uses os.{node.attr} on line {node.lineno}")
@@ -145,7 +176,7 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
     problems = [
         f"line {use.line} still uses {use.module}.{use.name} outside a _legacy_ function"
         for use in uses
-        if not codeview.is_legacy(use.scope)
+        if use.called and not codeview.is_legacy(use.scope)
     ]
     tree = ast.parse(after)
     for node in ast.walk(tree):
@@ -154,7 +185,7 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
                 if not isinstance(call, ast.Call):
                     continue
                 called = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
-                if called in {"sign", "encrypt", "generate_private_key", "generate", "generate_key"}:
+                if called in {"sign", "encrypt", "generate_private_key", "generate", "generate_key", "generate_parameters"}:
                     problems.append(
                         f"{node.name} calls {called}() on line {call.lineno}, "
                         "but legacy code may only decrypt or verify"
@@ -184,7 +215,7 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
             problems.append(f"uses {other_sig} instead of {wanted_sig}")
         has_dsa_key = any(cls in names for cls in PQC_CLASSES[wanted_sig])
         has_dsa_op = any(op in names for op in ("sign", "verify"))
-        if not (has_dsa_key or has_dsa_op):
+        if not (has_dsa_key or ("mldsa" in names and has_dsa_op)):
             problems.append(f"does not use a {wanted_sig} key")
     if problems:
         return Check(name, False, "; ".join(problems))

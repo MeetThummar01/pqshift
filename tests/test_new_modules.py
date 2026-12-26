@@ -154,3 +154,27 @@ def test_workspace_and_languages_helpers(project):
     assert "pytest" in ws.test_command("app/vault.py")
     assert languages.of("Dockerfile") is languages.CONFIG
     assert languages.of("Pay.kt") is languages.KOTLIN
+
+
+def test_target_rejects_flag_like_branch_and_config_validates_types(tmp_path):
+    with pytest.raises(target.TargetError, match="Invalid branch"):
+        target._safe_branch("--upload-pack=evil")
+
+    (tmp_path / "pqshift.toml").write_text('[policy]\nquantum_year = "soon"\n')
+    with pytest.raises(config.ConfigError, match="quantum_year"):
+        config.load(tmp_path)
+
+    (tmp_path / "pqshift.toml").write_text('[policy]\nmigration_years = -1\n')
+    with pytest.raises(config.ConfigError, match="migration_years"):
+        config.load(tmp_path)
+
+    (tmp_path / "pqshift.toml").write_text('project = "not-a-table"\n')
+    with pytest.raises(config.ConfigError, match="must be a table"):
+        config.load(tmp_path)
+
+
+def test_cli_supports_no_run_tests_flag(project, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "_draft", lambda space, args: seen.update(run_tests=args.run_tests) or 0)
+    assert cli.main(["draft", str(project.root), "app/vault.py", "--no-run-tests", "--ai", "off"]) == 0
+    assert seen["run_tests"] is False

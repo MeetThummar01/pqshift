@@ -36,8 +36,10 @@ def _version(text: str) -> tuple[int, ...]:
 
 def _node(version: tuple[int, ...]) -> str:
     major, minor = version[0], version[1] if len(version) > 1 else None
-    if major >= 25 or (major == 24 and (minor is None or minor >= 5)) or (major == 22 and (minor is None or minor >= 20)):
+    if major >= 25 or (major == 24 and (minor is None or minor >= 5)) or (major == 22 and minor is not None and minor >= 20):
         return OK
+    if major == 22 and minor is None:
+        return CHECK
     return OLD
 
 
@@ -134,10 +136,17 @@ JAVA_STEP = (
 )
 
 
+_STR_OR_COMMENT = re.compile(
+    r'("(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*)'
+)
+
+
 def _strip_comments(text: str, xml: bool = False) -> str:
     """Blank out comments while keeping line numbers intact."""
-    pattern = r"<!--.*?-->" if xml else r"/\*.*?\*/|(?<!:)//[^\n]*"
-    return re.sub(pattern, lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+    if xml:
+        return re.sub(r"<!--.*?-->", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+    return _STR_OR_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
 
 
 def read_file(path: str, text: str) -> list[Runtime]:
@@ -199,10 +208,12 @@ def read_file(path: str, text: str) -> list[Runtime]:
             what = f"Built for {match[1].strip()}. " + ("The operating system decides how .NET protects connections." if modern else "It is older than .NET 10, which has the new algorithms.")
             return result("runtime-dotnet", CHECK if modern else OLD, what if modern else f"{match[1].strip()}", DOTNET_STEP, line)
     if name == "Cargo.lock":
-        found = re.search(r'name = "rustls"\s+version = "([^"]+)"', text)
-        if found:
-            line = text.count("\n", 0, found.start(1)) + 1
-            return result("runtime-rust", OK if _version(found[1]) >= (0, 23, 27) else OLD, f"rustls {found[1]}",
+        rustls_entries = list(re.finditer(r'name = "rustls"\s+version = "([^"]+)"', text))
+        if rustls_entries:
+            old_entries = [m for m in rustls_entries if _version(m[1]) < (0, 23, 27)]
+            chosen = old_entries[0] if old_entries else rustls_entries[0]
+            line = text.count("\n", 0, chosen.start(1)) + 1
+            return result("runtime-rust", OLD if old_entries else OK, f"rustls {chosen[1]}",
                           "Update rustls to 0.23.27 or newer with its default aws-lc-rs provider.", line)
         if re.search(r'name = "(?:native-tls|openssl)"', text):
             return result("runtime-rust", CHECK, "Uses the computer's OpenSSL for connections.", SYSTEM_STEP, 1)
@@ -238,10 +249,15 @@ def _package_json(text: str, result, at) -> list[Runtime]:
     wanted = engines.get("node") if isinstance(engines, dict) else None
     if isinstance(wanted, str) and _version(wanted):
         line = next((n for n, _ in at(r'"node"\s*:')), 1)
-        verdict = _node(_version(wanted))
-        if verdict == OLD and re.match(r"\s*(?:>|\^|\d+\s*\|\||.*\|\|)", wanted):  # a range allows newer versions too
-            return result("runtime-node", CHECK, f"Allows Node.js {wanted}, and versions before 22.20 connect without post-quantum protection.", NODE_STEP, line)
-        return result("runtime-node", verdict, f"Node.js {wanted}", NODE_STEP, line)
+        clauses = [c.strip() for c in wanted.split("||") if c.strip()]
+        verdicts = [_node(_version(c)) for c in clauses if _version(c)]
+        if all(v == OK for v in verdicts) and len(clauses) == len(verdicts) and not any(
+            re.search(r"\b(?:22)\.(?:x|\*)\b|^[*x]$", c, re.I) for c in clauses
+        ):
+            return result("runtime-node", OK, f"Node.js {wanted}", NODE_STEP, line)
+        if len(clauses) == 1 and verdicts[0] == OLD and not re.match(r"\s*(?:>|\^)", wanted):
+            return result("runtime-node", OLD, f"Node.js {wanted}", NODE_STEP, line)
+        return result("runtime-node", CHECK, f"Allows Node.js {wanted}, and versions before 22.20 connect without post-quantum protection.", NODE_STEP, line)
     if not packages:
         return []
     return result("runtime-node", CHECK, "Uses Node.js, but nothing here says which version.", 'Add "engines": {"node": ">=24.5"} and run on that version.', 1)
@@ -250,8 +266,8 @@ def _package_json(text: str, result, at) -> list[Runtime]:
 def _compose(at, result) -> list[Runtime]:
     found = []
     for line, match in at(r"^\s*(?:-\s*)?image\s*:\s*['\"]?([^'\"\s#]+)"):
-        image = match[1]
-        if "$" in image:
+        image = re.sub(r"\$\{?(\w+)(?::-([^}]*))?\}?", lambda m: m[2] or "", match[1])
+        if not image or "$" in image:
             continue
         judged = _image(*_split_image(image))
         if not judged:

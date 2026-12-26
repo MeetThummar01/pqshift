@@ -87,16 +87,18 @@ class Workspace:
 
     def draft(self, path: str, run_tests: bool | None = None, progress: Progress = quiet) -> dict:
         """Have AI write a replacement, check it and save it for review."""
-        if not self.ask:
-            if self.ai_status.installed and not self.ai_status.logged_in:
-                raise ai_mod.AuthRequiredError(self.ai_status.message or "Sign in with Google (`pqshift login`) to draft changes.")
-            raise ai_mod.AIError(self.ai_status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
+        with self._lock:
+            ask, status, ai_name, model = self.ask, self.ai_status, self.ai_name, self.model
+        if not ask:
+            if status.installed and not status.logged_in:
+                raise ai_mod.AuthRequiredError(status.message or "Sign in with Google (`pqshift login`) to draft changes.")
+            raise ai_mod.AIError(status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
         site = self.site(path)
         project = self.project if run_tests is None else self.project.with_tests(run_tests)
         before = review.read_source(project, site.path)
         last = self.reviews.latest(site.path)
         reason = last["reason"] if last and last["status"] == review.REJECTED else ""
-        result = drafter.write_draft(project, site, before, self.ask, self.ai_name, reason, progress, model=self.model)
+        result = drafter.write_draft(project, site, before, ask, ai_name, reason, progress, model=model)
         return self.reviews.save(site, before, result)
 
     def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:

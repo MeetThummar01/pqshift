@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ElementTree
+from collections import Counter
 from pathlib import Path, PurePosixPath
 
 from pqshift import codeview, languages, platform, rules
@@ -44,8 +45,12 @@ CRYPTO_LIBRARY = re.compile(
     r"bouncycastle|bcprov|bcpkix|bcutil|bcpg|@noble/|liboqs|\bcryptography\b|circl|ml-?_?kem|ml-?_?dsa|aws-lc|hkdf|aes-gcm|\bsha2\b|\bpq-?_?crypto|"
     r"openssl|swift-crypto|rustls|golang\.org/x/crypto|\"engines\"|\"node\"\s*:\s*\"[\d.>=^~<| ]+\"", re.I,
 )
-BUILD_UNSAFE = re.compile(r"\b(?:curl|wget)\b|https?://|[|;&`]", re.I)
-LAYOUT = re.compile(r"^(?:</?(?:dependency|dependencies|scope|type)>.*|<version>[\w.${}-]+</version>|[\[\]{}(),\"'\s]*|(?:#|//|<!--).*|\"?\w[\w-]*\"?\s*[=:]?\s*[\[{(]|require\s*\(?|\[[\w.-]+\])$")
+BUILD_UNSAFE = re.compile(
+    r"\b(?:curl|wget)\b|(?:https?|ftp)://|git\+|ssh://|\bfile:|(?:github|gitlab|bitbucket):|\$\(|[|;&`]|\bpath\s*="
+    r"|\"(?:(?:pre|post)\w+|install|prepare|prepack|prepublish\w*)\"\s*:",
+    re.I,
+)
+LAYOUT = re.compile(r"^(?:</?(?:dependency|dependencies|scope|type)>|<version>[\w.${}-]+</version>|[\[\]{}(),\"'\s]*|(?:#|//|<!--).*|\"?\w[\w-]*\"?\s*[=:]?\s*[\[{(]|require\s*\(?|\[[\w.-]+\])$")
 
 
 def _run(command: list[str], folder: str) -> tuple[int, str]:
@@ -119,7 +124,10 @@ def check_syntax(path: str, before: str, after: str) -> Check:
 
 def _public(language: languages.Language, text: str) -> dict[str, set[str]]:
     """Names other files can use, with their parameters written without spaces."""
-    text = re.sub(r"/\*.*?\*/|(?<!:)//[^\n]*", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+    if language in (languages.PHP, languages.RUBY):
+        text = _strip_comments(text)
+    else:
+        text = re.sub(r"/\*.*?\*/|(?<!:)//[^\n]*", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
     found: dict[str, set[str]] = {}
     for match in re.finditer(language.public, text, re.M) if language.public else []:
         if codeview.COMMENT_LINE.match(match[0].lstrip("\n")):
@@ -159,8 +167,14 @@ def check_safe(path: str, before: str, after: str) -> Check:
         return Check(name, True, "Nothing to compare.")
     clean_before = _strip_comments(before)
     clean_after = _strip_comments(after)
-    known = {" ".join(m[0].split()) for m in re.finditer(pattern, clean_before, re.M)}
-    added = [m for m in re.finditer(pattern, clean_after, re.M) if " ".join(m[0].split()) not in known]
+    known = Counter(" ".join(m[0].split()) for m in re.finditer(pattern, clean_before, re.M))
+    added = []
+    for match in re.finditer(pattern, clean_after, re.M):
+        token = " ".join(match[0].split())
+        if known[token] > 0:
+            known[token] -= 1
+        else:
+            added.append(match)
     if added:
         return Check(name, False, "; ".join(f"adds {m[0].strip()[:80]} on line {clean_after.count(chr(10), 0, m.start()) + 1}" for m in added[:5]))
     return Check(name, True, "It adds no calls that run programs, load code or open files.")
@@ -178,8 +192,9 @@ def check_replacement(site: Site, after: str) -> Check:
     if weak := WEAKER.search(code):
         problems.append(f"{weak[0]} is weaker than the approved sizes")
     lines = after.splitlines()
-    for number, line in enumerate(lines, 1):
-        if (made := CREATES.search(_strip_comments(line))) and codeview.in_legacy(lines, number):
+    clean_lines = code.splitlines()
+    for number, clean_line in enumerate(clean_lines, 1):
+        if (made := CREATES.search(clean_line)) and codeview.in_legacy(lines, number):
             problems.append(f"line {number} calls {made[0].rstrip('(,) ')} in legacy code, which may only decrypt or verify")
     if problems:
         return Check(name, False, "; ".join(problems))
@@ -197,6 +212,10 @@ def check_setting(site: Site, before: str, after: str) -> Check:
         return Check(name, False, old[0].message)
     runtime_ok = ""
     if any(f.rule.startswith("runtime-") for f in site.findings):
+        old_rules = {r.rule for r in platform.read_file(site.path, before) if r.verdict == platform.OLD}
+        unresolved = [r for r in verdicts if r.verdict == platform.CHECK and r.rule in old_rules]
+        if unresolved:
+            return Check(name, False, unresolved[0].message)
         good = [r for r in verdicts if r.verdict == platform.OK]
         if not good:
             return Check(name, False, "The version is still not one that turns on hybrid key exchange.")

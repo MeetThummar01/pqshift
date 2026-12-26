@@ -79,7 +79,7 @@ def _parser() -> argparse.ArgumentParser:
     draft = add("draft", "have AI draft replacements and check them")
     draft.add_argument("files", nargs="*", help="files from the scan, such as bank/kyc.py")
     draft.add_argument("--top", type=int, default=0, metavar="N", help="draft the N most urgent files")
-    draft.add_argument("--run-tests", action="store_true", default=None, help="also run the project's tests, which runs its code on this computer")
+    draft.add_argument("--run-tests", action=argparse.BooleanOptionalAction, default=None, help="run (or skip) the project's tests, which runs its code on this computer")
     add_ai(draft)
     for name, text in (("show", "print a draft's diff and checks"), ("approve", "apply a draft"), ("reject", "turn a draft down")):
         command = add(name, text)

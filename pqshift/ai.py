@@ -64,12 +64,15 @@ def resolve(name: str = "auto") -> tuple[AIStatus, str, Ask | None]:
     if name not in ("auto", "antigravity", "api", "claude-code"):
         raise AIError(f"Unknown AI source {name!r}. Use auto, antigravity, api, claude-code or off.")
 
+    agy_probe = None
     if name == "antigravity" or (name == "auto" and antigravity.find_agy()):
         st = antigravity.probe()
-        if not st.installed or not st.logged_in:
+        if st.installed and st.logged_in:
+            label = f"Antigravity ({st.account})" if st.account else "Antigravity (Google)"
+            return st, label, antigravity.ask_antigravity
+        if name == "antigravity":
             return st, st.label, None
-        label = f"Antigravity ({st.account})" if st.account else "Antigravity (Google)"
-        return st, label, antigravity.ask_antigravity
+        agy_probe = st
 
     if name == "auto":
         if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
@@ -77,7 +80,7 @@ def resolve(name: str = "auto") -> tuple[AIStatus, str, Ask | None]:
         elif shutil.which("claude"):
             name = "claude-code"
         else:
-            return antigravity.probe(), "no AI", None
+            return agy_probe or antigravity.probe(), "no AI", None
 
     st = _claude_status(name)
     if name == "api":

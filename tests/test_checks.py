@@ -73,3 +73,26 @@ def test_secrets_in_the_environment_are_hidden_from_the_tests(project, monkeypat
 def test_run_tests_stays_off_when_not_allowed(project):
     result = checks.run_all(project, SITE, RSA_VAULT, PQC_VAULT)[-1]
     assert result.passed is None and "allow it" in result.detail
+
+
+def test_check_safe_blocks_indirect_aliasing_and_check_replacement_handles_type_hints(project):
+    assert not checks.check_safe(RSA_VAULT, PQC_VAULT + "\nf = eval\nf('1')\n").passed
+    assert not checks.check_safe(RSA_VAULT, PQC_VAULT + "\n(lambda g: g('os'))(__import__)\n").passed
+    assert not checks.check_safe(RSA_VAULT, PQC_VAULT + "\nbreakpoint()\n").passed
+    assert not checks.check_safe(RSA_VAULT, PQC_VAULT + "\nx: object = os\nx.system('id')\n").passed
+    assert not checks.check_safe(RSA_VAULT, PQC_VAULT + "\npack = (os,)\n").passed
+
+    hinted = (
+        "from cryptography.hazmat.primitives.asymmetric import mlkem, rsa\n"
+        "def new_key():\n    return mlkem.MLKEM768PrivateKey.generate()\n"
+        "def seal(key: mlkem.MLKEM768PrivateKey | rsa.RSAPrivateKey, note: bytes) -> bytes:\n"
+        "    s, ct = key.public_key().encapsulate()\n    return ct + s + note\n"
+    )
+    assert checks.check_replacement(project, SITE, hinted).passed
+
+    sig_site = Site("app/sign.py", [], ["RSA"], ["signature"])
+    fake_sig = "def verify(k, m, s):\n    return k.verify(s, m)\n"
+    assert not checks.check_replacement(project, sig_site, fake_sig).passed
+
+    dh_legacy = PQC_VAULT + "\ndef _legacy_dh():\n    return dh.generate_parameters(2, 2048)\n"
+    assert not checks.check_replacement(project, SITE, dh_legacy).passed

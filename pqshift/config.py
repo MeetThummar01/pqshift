@@ -124,6 +124,8 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         raise ConfigError(f"{path} is not valid TOML: {error}") from None
 
     project = raw.get("project", {})
+    if not isinstance(project, dict):
+        raise ConfigError("[project] must be a table.")
     for key in ("source", "test_command"):
         value = project.get(key, [])
         if not isinstance(value, list) or not all(isinstance(part, str) for part in value):
@@ -132,13 +134,23 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
     for folder in source:
         if not (root / folder).resolve().is_relative_to(root):
             raise ConfigError(f"The source folder {folder} is outside the project.")
+    raw_policy = raw.get("policy", {})
+    if not isinstance(raw_policy, dict):
+        raise ConfigError("[policy] must be a table.")
     try:
-        policy = Policy(**raw.get("policy", {}))
+        policy = Policy(**raw_policy)
     except TypeError as error:
         raise ConfigError(f"Unknown setting in [policy]: {error}") from None
     _one_of(policy.encryption, ENCRYPTION, "policy.encryption")
     _one_of(policy.signatures, SIGNATURES, "policy.signatures")
-    assets = [_asset(entry) for entry in raw.get("asset", [])]
+    if type(policy.quantum_year) is not int or policy.quantum_year < 2000:
+        raise ConfigError("policy.quantum_year must be a valid year.")
+    if type(policy.migration_years) is not int or policy.migration_years < 0:
+        raise ConfigError("policy.migration_years must be a whole number, 0 or more.")
+    raw_assets = raw.get("asset", [])
+    if not isinstance(raw_assets, list) or not all(isinstance(entry, dict) for entry in raw_assets):
+        raise ConfigError("[[asset]] entries must be tables.")
+    assets = [_asset(entry) for entry in raw_assets]
     return Project(
         root=root,
         source=source,
