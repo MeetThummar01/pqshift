@@ -19,6 +19,7 @@ from pqshift.checks import Edit
 from pqshift.config import Project
 from pqshift.drafter import Draft
 from pqshift.scanner import Finding, Site
+from pqshift.steps import Trail
 
 READY, FAILED, APPROVED, REJECTED = "ready", "failed", "approved", "rejected"
 TESTS = "The project's tests pass"
@@ -127,6 +128,7 @@ class Reviews:
             "model": draft.model,
             "model_name": draft.model_name,
             "effort": draft.effort,
+            "steps": draft.steps,
         }
         record["after_sha256"] = fingerprint(record)
         with _lock, _file_lock(self.log_path.with_suffix(".lock")):
@@ -210,12 +212,13 @@ class Reviews:
 
     # Decisions
 
-    def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
+    def approve(self, draft_id: str, reviewer: str, seen_sha256: str, trail: Trail | None = None) -> dict:
         """Check the draft again and write it to the source file.
 
         `seen_sha256` is the hash of the code the reviewer was shown. If the draft or the
         source file has changed since then, nothing is written.
         """
+        trail = trail or Trail()
         reviewer = _named(reviewer)
         private_key = signing.load_private_key(reviewer)
         if self.project.policy.require_signed_approval and private_key is None:
@@ -248,10 +251,11 @@ class Reviews:
                 before, after = record["before"], record["after"]
 
             # Run checks outside _lock so state reads and rejections are not blocked by slow test suites.
+            trail.start("check")
             if kind == "migration":
                 results = migrate.run_checks(self.project, source_path, after)
             else:
-                results = checks.run_all(project, site, before, after, edits)
+                results = checks.run_all(project, site, before, after, edits, trail.checks)
 
             with _lock:
                 record = self.get(draft_id)
@@ -274,6 +278,7 @@ class Reviews:
                     self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
                     raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
                 self._unchanged(record, "changed while the checks ran")
+                trail.start("apply")
 
                 if kind == "migration":
                     dest = _safe_target(self.project.state_dir, record["path"])

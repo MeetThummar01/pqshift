@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -791,41 +792,52 @@ def run_tests(project: Project, path: str, after: str | None = None, edits: tupl
         return check_tests(copy, *plan)
 
 
-def run_all(project: Project, site: Site, before: str, after: str, edits: tuple[Edit, ...] = ()) -> list[Check]:
-    """Run every check in order and stop at the first failure."""
+def run_all(
+    project: Project, site: Site, before: str, after: str, edits: tuple[Edit, ...] = (),
+    watch: Callable[[list[dict]], None] = lambda checks: None,
+) -> list[Check]:
+    """Run every check in order and stop at the first failure. `watch` gets the whole list each time one starts or ends."""
     from pqshift import checks_other as other
 
     before, after = before.removeprefix("\ufeff"), after.removeprefix("\ufeff")
     if site.path.endswith(".py"):
         steps = [
-            lambda: _valid_python(after),
-            lambda: check_interface(before, after),
-            lambda: check_safe(before, after),
-            lambda: check_replacement(project, site, after) if codeview.read(before)[0] else other.check_replacement(site, after),
-            lambda: check_rescan(site, after),
+            ("It is valid Python", lambda: _valid_python(after)),
+            (other.CALLABLE, lambda: check_interface(before, after)),
+            ("No unexpected imports or calls", lambda: check_safe(before, after)),
+            (other.REPLACED, lambda: check_replacement(project, site, after) if codeview.read(before)[0] else other.check_replacement(site, after)),
+            ("The scanner agrees", lambda: check_rescan(site, after)),
         ]
     elif languages.of(site.path) is languages.CONFIG:
-        steps = [lambda: other.check_syntax(site.path, before, after), lambda: other.check_safe(site.path, before, after),
-                 lambda: other.check_setting(site, before, after)]
+        steps = [
+            (other.syntax_name(site.path), lambda: other.check_syntax(site.path, before, after)),
+            (other.SAFE, lambda: other.check_safe(site.path, before, after)),
+            (other.SETTING, lambda: other.check_setting(site, before, after)),
+        ]
     else:
         steps = [
-            lambda: other.check_syntax(site.path, before, after),
-            lambda: other.check_interface(site.path, before, after),
-            lambda: other.check_safe(site.path, before, after),
-            lambda: other.check_replacement(site, after),
-            lambda: check_rescan(site, after),
+            (other.syntax_name(site.path), lambda: other.check_syntax(site.path, before, after)),
+            (other.CALLABLE, lambda: other.check_interface(site.path, before, after)),
+            (other.SAFE, lambda: other.check_safe(site.path, before, after)),
+            (other.REPLACED, lambda: other.check_replacement(site, after)),
+            ("The scanner agrees", lambda: check_rescan(site, after)),
         ]
     if edits:
         for edit in edits:
-            steps.append(lambda e=edit: other.check_syntax(e.path, e.before, e.after))
-            steps.append(lambda e=edit: other.check_safe(e.path, e.before, e.after))
+            steps.append((other.syntax_name(edit.path), lambda e=edit: other.check_syntax(e.path, e.before, e.after)))
+            steps.append((other.SAFE, lambda e=edit: other.check_safe(e.path, e.before, e.after)))
     if edits or languages.BUILD_FILES.search(site.path):
-        steps.append(lambda: other.check_build_files([*edits, *([Edit(site.path, before, after)] if languages.BUILD_FILES.search(site.path) else [])]))
-    steps.append(lambda: run_tests(project, site.path, after, edits))
+        steps.append((other.BUILD, lambda: other.check_build_files([*edits, *([Edit(site.path, before, after)] if languages.BUILD_FILES.search(site.path) else [])])))
+    steps.append(("The project's tests pass", lambda: run_tests(project, site.path, after, edits)))
     results = []
-    for step in steps:
-        results.append(step())
-        if results[-1].passed is False:
+    shown = [{"name": name, "state": "wait"} for name, _ in steps]
+    for at, (_, step) in enumerate(steps):
+        shown[at]["state"] = "live"
+        watch([dict(check) for check in shown])
+        results.append(result := step())
+        shown[at] = {"name": result.name, "state": "ok" if result.passed else "skip" if result.passed is None else "bad"}
+        watch([dict(check) for check in shown])
+        if result.passed is False:
             break
     return results
 

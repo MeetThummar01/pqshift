@@ -8,12 +8,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 from pqshift.ai import AIError, AIStatus, Ask, Question, Reply, choose as _choose
 
 
 ClaudeError = AIError
+ANSWER_LIMIT = 900  # seconds
 DEFAULT_MODELS = {"fast": "claude-sonnet-5-6", "strong": "claude-opus-5-6"}
 
 
@@ -54,16 +56,27 @@ def ask_api(question: Question) -> dict:
     import anthropic
 
     def call(model: str):
+        question.listen("again", "")
         with anthropic.Anthropic().beta.messages.stream(
             model=model,
             max_tokens=64000,
             system=question.system,
             messages=[{"role": "user", "content": question.prompt}],
+            thinking={"type": "adaptive", "display": "summarized"},  # otherwise the thinking arrives empty
             output_config={"effort": question.effort, "format": {"type": "json_schema", "schema": question.schema}},
             # If a safety filter declines the request, the API retries it on another Claude model.
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
         ) as stream:
+            for event in stream:
+                if event.type == "thinking":
+                    question.listen("thinking", event.thinking)
+                elif event.type == "text":
+                    question.listen("writing", event.text)
+                elif event.type == "content_block_start" and event.content_block.type == "thinking":
+                    question.listen("thinking", "\n\n")
+                elif event.type == "content_block_start" and event.content_block.type == "fallback":
+                    question.listen("again", "Another Claude model took over")
             return stream.get_final_message()
 
     base_model = _model_for(question)
@@ -80,6 +93,7 @@ def ask_api(question: Question) -> dict:
                 raise ClaudeError("The Claude API rejected the credentials.") from error
             except anthropic.RateLimitError as error:
                 if delay is not None:
+                    question.listen("note", "The rate limit was reached, so pqshift is waiting to try again")
                     time.sleep(delay)
                     continue
                 if idx == len(models) - 1:
@@ -109,32 +123,91 @@ def _model_used(usage, asked: str) -> str:
     return max(written, key=written.get, default="")
 
 
+def _follow(line: str, question: Question) -> dict | None:
+    """Pass on one line of what Claude Code prints while it works. Returns the last line, which has the answer."""
+    try:
+        said = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(said, dict) or said.get("type") == "result":
+        return said if isinstance(said, dict) else None
+    event = said.get("event")
+    if said.get("type") != "stream_event" or not isinstance(event, dict):
+        return None
+    if event.get("type") == "content_block_start":
+        kind = (event.get("content_block") or {}).get("type")
+        if kind == "thinking":
+            question.listen("thinking", "\n\n")
+        elif kind == "tool_use":  # the answer. A second one means the first had the wrong shape
+            question.listen("again", "")
+    elif event.get("type") == "content_block_delta":
+        delta = event.get("delta") or {}
+        if delta.get("type") == "thinking_delta" and delta.get("thinking"):
+            question.listen("thinking", delta["thinking"])
+        elif delta.get("type") == "input_json_delta" and delta.get("partial_json"):
+            question.listen("writing", delta["partial_json"])
+    return None
+
+
 def ask_claude_code(question: Question) -> dict:
     """Use the Claude Code CLI and its existing login, with every tool turned off."""
     command = [
         shutil.which("claude") or "claude", "-p", "--model", _model_for(question), "--effort", question.effort,
         "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
         "--no-session-persistence", "--system-prompt", question.system,
-        "--output-format", "json", "--json-schema", json.dumps(question.schema),
+        "--settings", '{"showThinkingSummaries": true}',
+        "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--json-schema", json.dumps(question.schema),
     ]
+    reply, said, late = None, "", threading.Event()
     # An empty folder, so the CLI can't pick up project instructions from the scanned code.
     with tempfile.TemporaryDirectory(prefix="pqshift-ai-", ignore_cleanup_errors=True) as folder:
+        errors = os.path.join(folder, "errors.log")
+        work = os.path.join(folder, "work")
+        os.mkdir(work)
         try:
-            result = subprocess.run(
-                command, input=question.prompt, cwd=folder, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=900,
-            )
-        except subprocess.TimeoutExpired:
-            raise ClaudeError("Claude did not answer within 15 minutes.") from None
+            with open(errors, "wb") as stderr:
+                running = subprocess.Popen(
+                    command, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                    text=True, encoding="utf-8", errors="replace",
+                )
         except OSError as error:
             raise ClaudeError(f"Could not start the Claude CLI: {error}") from error
-    try:
-        reply = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        raise ClaudeError(f"The Claude CLI failed: {(result.stderr or result.stdout).strip()[-500:]}") from None
-    if not isinstance(reply, dict) or reply.get("is_error") or "structured_output" not in reply:
-        detail = reply.get("result") or reply.get("subtype") if isinstance(reply, dict) else "unexpected JSON shape"
-        raise ClaudeError(f"The Claude CLI failed: {detail}")
+
+        def stop() -> None:
+            late.set()
+            running.kill()
+
+        def send() -> None:
+            try:
+                with running.stdin:
+                    running.stdin.write(question.prompt)
+            except OSError:
+                pass  # it ended early, and what it printed says why
+
+        timer = threading.Timer(ANSWER_LIMIT, stop)
+        timer.start()
+        threading.Thread(target=send, daemon=True).start()
+        try:
+            with running.stdout:
+                for line in running.stdout:
+                    if last := _follow(line, question):
+                        reply = last
+                    elif not line.startswith("{"):
+                        said = (said + line)[-500:]
+            running.wait()
+        finally:
+            timer.cancel()
+            if running.poll() is None:
+                running.kill()
+                running.wait()
+        with open(errors, encoding="utf-8", errors="replace") as stderr:
+            said = stderr.read().strip()[-500:] or said.strip()
+    if reply is None and late.is_set():
+        raise ClaudeError("Claude did not answer within 15 minutes.")
+    if reply is None:
+        raise ClaudeError(f"The Claude CLI failed: {said or f'exit code {running.returncode}'}")
+    if reply.get("is_error") or "structured_output" not in reply:
+        raise ClaudeError(f"The Claude CLI failed: {reply.get('result') or reply.get('subtype')}")
     return Reply(reply["structured_output"], _model_used(reply.get("modelUsage"), _model_for(question)), effort=question.effort)
 
 

@@ -89,9 +89,21 @@ def _unbalanced(text: str) -> int:
     return sum(abs(bare.count(a) - bare.count(b)) for a, b in ("()", "[]", "{}"))
 
 
+CALLABLE = "Other code can still call it"
+SAFE = "No unexpected calls"
+REPLACED = "RSA and ECC no longer protect new data"
+SETTING = "The setting turns on post-quantum protection"
+BUILD = "Build files only gain known crypto libraries"
+
+
+def syntax_name(path: str) -> str:
+    language = languages.of(path)
+    return "It is a valid file" if language is languages.CONFIG else f"It is valid {language.name}"
+
+
 def check_syntax(path: str, before: str, after: str) -> Check:
     language = languages.of(path)
-    name = "It is a valid file" if language is languages.CONFIG else f"It is valid {language.name}"
+    name = syntax_name(path)
     if not after.strip():
         return Check(name, False, "The draft is empty.")
     suffix = PurePosixPath(path).suffix.lower()
@@ -148,7 +160,7 @@ def _public(language: languages.Language, text: str) -> dict[str, set[str]]:
 
 
 def check_interface(path: str, before: str, after: str) -> Check:
-    name = "Other code can still call it"
+    name = CALLABLE
     language = languages.of(path)
     old, new = _public(language, before), _public(language, after)
     gone = [key for key in old if key not in new]
@@ -161,7 +173,7 @@ def check_interface(path: str, before: str, after: str) -> Check:
 
 
 def check_safe(path: str, before: str, after: str) -> Check:
-    name = "No unexpected calls"
+    name = SAFE
     pattern = languages.of(path).risky
     if not pattern:
         return Check(name, True, "Nothing to compare.")
@@ -182,7 +194,7 @@ def check_safe(path: str, before: str, after: str) -> Check:
 
 def check_replacement(site: Site, after: str) -> Check:
     """The approved algorithms must be in real code, and old ones may only read old records."""
-    name = "RSA and ECC no longer protect new data"
+    name = REPLACED
     code = _strip_comments(after)
     problems = []
     if site.harvestable and not KEM.search(code):
@@ -203,7 +215,7 @@ def check_replacement(site: Site, after: str) -> Check:
 
 
 def check_setting(site: Site, before: str, after: str) -> Check:
-    name = "The setting turns on post-quantum protection"
+    name = SETTING
     if before.strip() == after.strip():
         return Check(name, False, "The draft changes nothing.")
     verdicts = platform.read_file(site.path, after)
@@ -235,7 +247,7 @@ def check_setting(site: Site, before: str, after: str) -> Check:
 
 def check_build_files(edits: list[Edit]) -> Check:
     """A build file can pull in any code, so only version changes and known crypto libraries pass."""
-    name = "Build files only gain known crypto libraries"
+    name = BUILD
 
     def shape(line: str) -> str:
         return re.sub(r"[\d.,\s\"'v]+", "", line)

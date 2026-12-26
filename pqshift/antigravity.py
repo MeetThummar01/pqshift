@@ -439,7 +439,8 @@ def _run_coro(coro):
 class _RestrictedClient(acp.Client):
     """Tool-less ACP client: denies every permission request and cancels on any tool call."""
 
-    def __init__(self) -> None:
+    def __init__(self, listen: Callable[[str, str], None] = lambda kind, text: None) -> None:
+        self.listen = listen
         self.chunks: list[str] = []
         self.tool_attempted: str = ""
         self.conn: Any = None
@@ -455,6 +456,9 @@ class _RestrictedClient(acp.Client):
             content = getattr(update, "content", None)
             if isinstance(content, s.TextContentBlock) or getattr(content, "type", "") == "text":
                 self.chunks.append(getattr(content, "text", ""))
+                self.listen("writing", self.chunks[-1])
+        elif isinstance(update, s.AgentThoughtChunk) or kind == "agent_thought_chunk":
+            self.listen("thinking", getattr(getattr(update, "content", None), "text", ""))
         elif isinstance(update, (s.ToolCallStart, s.ToolCallProgress)) or kind in ("tool_call", "tool_call_update"):
             name = getattr(update, "name", "") or getattr(update, "title", "") or "tool"
             self.tool_attempted = self.tool_attempted or name
@@ -1214,7 +1218,7 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
     cmd, args = _launch_args(exe, *_acp_args(exe))
     with tempfile.TemporaryDirectory(prefix="pqshift-acp-", ignore_cleanup_errors=True) as temp_dir:
         stderr_path = Path(temp_dir) / "stderr.log"
-        client = _RestrictedClient()
+        client = _RestrictedClient(question.listen)
         try:
             with open(stderr_path, "wb") as stderr_file:
                 async with acp.spawn_agent_process(
@@ -1294,6 +1298,7 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
 
                         if repair_turn == 1:
                             raise AIError(f"Antigravity's reply did not match the expected JSON format: {problem}")
+                        question.listen("again", "The answer had the wrong shape, so AI is writing it again")
                         text = (
                             f"Your previous reply failed JSON validation: {problem}\n"
                             "Return ONLY a single valid raw JSON object matching the required schema, with no markdown fences."
@@ -1334,10 +1339,12 @@ def ask_antigravity(question: Question) -> dict:
                     raise AuthRequiredError("Sign in with your Google Account (pqshift login) to use Antigravity.") from error
                 if _is_rate_limit(error):
                     if delay is not None:
+                        question.listen("note", "The rate limit was reached, so pqshift is waiting to try again")
                         time.sleep(delay)
                         continue
                     already_light = "helium" in str(error).lower() or "hydrogen" in str(error).lower()
                     if idx < len(models_to_try) - 1 and not already_light:
+                        question.listen("again", "The rate limit was reached, so a lighter model is taking over")
                         break
                     raise AIError("Antigravity rate limit reached. Try again in a few minutes.") from error
                 raise AIError(f"Antigravity ACP error: {error}") from error

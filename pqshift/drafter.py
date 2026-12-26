@@ -9,6 +9,7 @@ from pqshift.ai import AIError, Ask, Question
 from pqshift.checks import Check, Edit
 from pqshift.config import Asset, Policy, Project
 from pqshift.scanner import Site
+from pqshift.steps import Trail
 
 MAX_ATTEMPTS = 3
 MAX_RELATED = 60_000
@@ -129,6 +130,7 @@ class Draft:
     model: str = ""
     model_name: str = ""
     effort: str = ""
+    steps: list[dict] = field(default_factory=list)  # how it was made, for the page
 
     @property
     def passed(self) -> bool:
@@ -203,6 +205,14 @@ Build files, which only build_edits can change:
     return prompt
 
 
+def becomes(site: Site, policy: Policy) -> list[str]:
+    """The algorithms this file should move to, for showing next to the ones it has."""
+    wanted = [policy.encryption] if site.harvestable else []
+    if "signature" in site.roles:
+        wanted.append(policy.signatures)
+    return wanted or ["X25519MLKEM768"]
+
+
 def _approved(site: Site, policy: Policy) -> str:
     wanted = [policy.encryption + " with AES-256-GCM or HKDF"] if site.harvestable else []
     if "signature" in site.roles:
@@ -274,14 +284,19 @@ def write_draft(
     model: str = "",
 ) -> Draft:
     """Ask for a draft, check it, and send failures back until it passes or attempts run out."""
+    trail = Trail.of(progress)
+    trail.expect(*(["tests"] if project.run_tests else []), "read", "think", "write", "check")
     if project.run_tests:
-        progress("Running the tests on the current code")
+        trail.say("Running the tests on the current code")
+        trail.start("tests")
         baseline = checks.run_tests(project, site.path)
         if baseline.passed is False:
             raise DraftError(
                 "The project's tests already fail, so they can't judge a draft. Fix them, or draft without running tests.\n" + baseline.detail
             )
+        trail.note(baseline.detail)
 
+    trail.start("read")
     build = {}
     if languages.of(site.path) not in (languages.CONFIG, languages.PYTHON):
         for path in languages.build_files(project.root, site.path)[:4]:
@@ -290,18 +305,24 @@ def write_draft(
                 build[path] = text
     first_notes = [f"A reviewer rejected the last draft: {rejected_because}"] if rejected_because else []
     notes, failures = list(first_notes), []
+    trail.put(files=[site.path, *build, *(path for path, _ in _related(project, site.path, source))])
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        progress(f"Writing draft {attempt} of up to {MAX_ATTEMPTS}")
-        question = Question(system_for(site.path), build_prompt(project, site, source.removeprefix("\ufeff"), notes, build), SCHEMA, model=model, effort="high", tier="strong")
+        trail.say(f"Writing draft {attempt} of up to {MAX_ATTEMPTS}")
+        if attempt > 1:
+            trail.expect("think", "write", "check", attempt=attempt)
+        trail.start("think")
+        prompt = build_prompt(project, site, source.removeprefix("\ufeff"), notes, build)
+        question = Question(system_for(site.path), prompt, SCHEMA, model=model, effort="high", tier="strong", listen=trail.listen)
         try:
             reply = _validate(ask(question))
         except AIError as error:
             raise DraftError(str(error)) from error
         code = reply["code"].replace("\r\n", "\n").rstrip() + "\n"
-        progress(f"Checking draft {attempt}")
+        trail.say(f"Checking draft {attempt}")
+        trail.start("check")
         try:
             edits = _apply_edits(build, reply.get("build_edits", []))
-            results = checks.run_all(project, site, source, code, edits)
+            results = checks.run_all(project, site, source, code, edits, trail.checks)
         except ValueError as error:
             edits, results = (), [Check("The build file edits fit", False, str(error))]
         draft = Draft(
@@ -309,8 +330,10 @@ def write_draft(
             **written_by(reply),
         )
         if draft.passed:
+            trail.done()
             break
         failed = results[-1]
+        trail.fail(f"{failed.name}: {failed.detail}")
         failures.append(f"{failed.name}: {failed.detail}")
         edit_note = ""
         if edits:
@@ -321,4 +344,5 @@ def write_draft(
             f'Your previous draft failed a check.\n<file path="previous draft">\n{code}</file>{edit_note}\n'
             f"Failed check: {failed.name}\n{failed.detail}\nFix the cause and return the whole file again.",
         ]
+    draft.steps = trail.record()
     return draft

@@ -5,7 +5,7 @@ import os
 import secrets
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from pqshift import target
@@ -29,6 +29,9 @@ class Question:
     model: str = ""
     effort: str = "high"
     tier: str = "strong"  # "fast" for triage, "strong" for drafting
+    # Called while the AI answers, with one of these and some text: "thinking", "writing" (a piece of the
+    # raw answer), "again" (the answer starts over, and why) or "note" (something else worth showing).
+    listen: Callable[[str, str], None] = field(default=lambda kind, text: None, compare=False, repr=False)
 
 
 Ask = Callable[[Question], dict]

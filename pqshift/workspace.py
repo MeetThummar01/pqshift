@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import date
 
 from pqshift import ai as ai_mod, checks, drafter, migrate, milestones, plan, ranking, review, scanner, signing, target, triage
+from pqshift.steps import Trail
 
 ERRORS = (
     target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, signing.SigningError, target.config.ConfigError,
@@ -23,12 +24,27 @@ class Workspace:
         self.ai_mode = ai
         self.model = model or os.environ.get("PQSHIFT_MODEL", "")
         self.ai_status, self.ai_name, self.ask = ai_mod.resolve(ai)
+        trail = progress = Trail.of(progress)
+        trail.expect("get", "scan", *(["triage"] if self.ask else []), "rank")
+        trail.start("get")
         self.project = target.open_project(where, run_tests, progress)
         self.reviews = review.Reviews(self.project)
+        trail.note(self.project.name)
+        trail.start("scan")
         self.report = scanner.survey(self.project, progress)
+        files = self.report.files
+        flagged = len(self.report.sites) + len(self.report.waiting) + len(self.report.leave)
+        trail.note(f"Read {files} file{'' if files == 1 else 's'}. {flagged or 'None'} use{'s' if flagged == 1 else ''} old crypto.")
+        if self.ask:
+            trail.start("triage")
         self.note = triage.describe(self.project, self.report, self.ask, progress, model=self.model, ai_name=self.ai_name)
         if not self.ask and self.ai_status.provider != "off" and self.ai_status.installed and self.ai_status.message and not self.note:
             self.note = self.ai_status.message
+        if self.ask and self.note.startswith(triage.UNREAD):
+            trail.fail(self.note)
+        trail.start("rank")
+        ranking.rank(self.project, self.report.sites)
+        trail.done()
 
     def bind_ai(self, status: ai_mod.AIStatus | None = None) -> ai_mod.AIStatus:
         """Bind AI credentials synchronously so can_draft updates immediately after sign-in."""
@@ -141,8 +157,8 @@ class Workspace:
         result = migrate.draft_migration(self.project, found, source, ask, ai_name, reason, progress, model=model)
         return self.reviews.save(found, before, result, kind="migration", source_path=path)
 
-    def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
-        record = self.reviews.approve(draft_id, reviewer, seen_sha256)
+    def approve(self, draft_id: str, reviewer: str, seen_sha256: str, trail: Trail | None = None) -> dict:
+        record = self.reviews.approve(draft_id, reviewer, seen_sha256, trail)
         paths = [] if record.get("kind") == "migration" else [record["path"], *(edit["path"] for edit in record.get("edits", []))]
         rescanned = {path: scanner.findings_in(self.project.root, path) for path in paths}
         with self._lock:

@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -56,9 +57,12 @@ def fake_api(monkeypatch):
                 {"type": "message_start", "message": {
                     "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-6", "content": [],
                     "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}},
-                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": seen["text"]}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Use a KEM."}},
                 {"type": "content_block_stop", "index": 0},
+                {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": seen["text"]}},
+                {"type": "content_block_stop", "index": 1},
                 {"type": "message_delta", "delta": {"stop_reason": seen["stop"], "stop_sequence": None}, "usage": {"output_tokens": 9}},
                 {"type": "message_stop"},
             ]
@@ -81,12 +85,15 @@ def fake_api(monkeypatch):
 
 def test_the_api_request_and_reply(fake_api):
     fake_api |= {"text": json.dumps(reply("x = 1")), "stop": "end_turn"}
-    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, "claude-opus-5-6")
+    heard = []
+    q = claude.Question("sys", "Rewrite this", drafter.SCHEMA, "claude-opus-5-6", listen=lambda *said: heard.append(said))
     out = claude.ask_api(q)
+    assert ("thinking", "Use a KEM.") in heard and heard[-1] == ("writing", fake_api["text"])
     assert out["code"] == "x = 1" and (out.model, out.effort) == ("claude-opus-5-6", "high")
     body = fake_api["body"]
     assert body["model"] == "claude-opus-5-6"
     assert body["output_config"]["format"]["schema"] == drafter.SCHEMA
+    assert body["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert body["fallbacks"] == "default" and "tools" not in body
 
 
@@ -98,10 +105,71 @@ def test_unusable_api_replies_become_clear_errors(fake_api, text, stop):
         drafter._validate(claude.ask_api(q))
 
 
-def test_claude_code_names_the_model_that_wrote_the_answer(monkeypatch):
+@pytest.fixture
+def fake_claude(monkeypatch, tmp_path):
+    """Runs a small program in place of Claude Code. It prints `lines`, then whatever `tail` does."""
+    seen = {"lines": [], "tail": ""}
+    start = subprocess.Popen
+
+    def popen(command, **kwargs):
+        script = tmp_path / "fake_claude.py"
+        script.write_text(
+            "import sys\nprompt = sys.stdin.read()\n"
+            + "".join(f"print({json.dumps(line)!r}, flush=True)\n" for line in seen["lines"]) + seen["tail"], encoding="utf-8",
+        )
+        seen["command"] = command
+        return start([sys.executable, str(script)], **kwargs)
+
+    monkeypatch.setattr(claude.subprocess, "Popen", popen)
+    return seen
+
+
+def _event(kind, **rest):
+    return {"type": "stream_event", "event": {"type": kind, **rest}}
+
+
+def test_claude_code_shows_its_thinking_and_the_answer_as_they_arrive(fake_claude):
+    piece = lambda text: _event("content_block_delta", delta={"type": "input_json_delta", "partial_json": text})
+    fake_claude["lines"] = [
+        {"type": "system", "subtype": "init"},
+        _event("content_block_start", content_block={"type": "thinking"}),
+        _event("content_block_delta", delta={"type": "thinking_delta", "thinking": "Use a KEM."}),
+        _event("content_block_start", content_block={"type": "tool_use", "name": "StructuredOutput"}),
+        piece('{"code": "x'), piece(' = 1"'),
+        {"type": "result", "is_error": False, "structured_output": reply("x = 1")},
+    ]
+    heard = []
+    out = claude.ask_claude_code(claude.Question("sys", "Rewrite this", drafter.SCHEMA, listen=lambda *said: heard.append(said)))
+    assert out["code"] == "x = 1"
+    assert ("thinking", "Use a KEM.") in heard
+    assert [text for kind, text in heard if kind == "writing"] == ['{"code": "x', ' = 1"']
+    command = fake_claude["command"]
+    assert command[command.index("--tools") + 1] == "" and "stream-json" in command
+
+
+@pytest.mark.parametrize("lines, tail, message", [
+    ([], "print('no such model', file=sys.stderr); sys.exit(1)", "no such model"),
+    ([], "print('plain words')", "plain words"),
+    ([{"type": "result", "is_error": True, "result": "Please run /login"}], "", "Please run /login"),
+    ([{"type": "result", "subtype": "error_max_turns"}], "", "error_max_turns"),
+])
+def test_a_failing_claude_code_says_why(fake_claude, lines, tail, message):
+    fake_claude |= {"lines": lines, "tail": tail}
+    with pytest.raises(claude.ClaudeError, match=message):
+        claude.ask_claude_code(claude.Question("sys", "Rewrite this", drafter.SCHEMA))
+
+
+def test_claude_code_is_stopped_when_it_takes_too_long(fake_claude, monkeypatch):
+    monkeypatch.setattr(claude, "ANSWER_LIMIT", 1)
+    fake_claude["tail"] = "import time; time.sleep(60)"
+    with pytest.raises(claude.ClaudeError, match="did not answer"):
+        claude.ask_claude_code(claude.Question("sys", "Rewrite this", drafter.SCHEMA))
+
+
+def test_claude_code_names_the_model_that_wrote_the_answer(fake_claude):
     usage = {"claude-haiku-5-5": {"outputTokens": 12}, "claude-opus-5-6": {"outputTokens": 900}}
     printed = {"structured_output": reply("x = 1"), "modelUsage": usage}
-    monkeypatch.setattr(claude.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(printed), ""))
+    fake_claude["lines"] = [{"type": "result"} | printed]
     out = claude.ask_claude_code(claude.Question("sys", "Rewrite this", drafter.SCHEMA))
     assert out["code"] == "x = 1" and out.model == "claude-opus-5-6"
     # An alias such as "opus" isn't in the report, so take the model that wrote the most

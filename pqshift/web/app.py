@@ -11,7 +11,8 @@ from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import ai as ai_mod, antigravity, claude_login, milestones, plan, ranking, review, target
+from pqshift import ai as ai_mod, antigravity, claude_login, drafter, milestones, plan, ranking, review, target
+from pqshift.steps import Trail
 from pqshift.workspace import ERRORS, Workspace
 
 WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
@@ -57,8 +58,10 @@ def create_app(
     spaces: dict[str, Workspace] = {}  # holds the open project under "now"
     opening = {"running": False, "message": "", "error": "", "target": ""}
     jobs: dict[str, dict] = {}
+    trails: dict[str, Trail] = {}  # the steps of each job, and of the project being opened under ""
+    approving: dict[str, Trail] = {}  # the steps of each approval that is running
     ai_setup = {"running": False, "phase": "idle", "message": "", "error": ""}
-    ai_triage = {"running": False, "error": ""}
+    ai_triage = {"running": False, "message": "", "error": ""}
     ai_login = {
         "running": False,
         "provider": "antigravity",
@@ -101,12 +104,16 @@ def create_app(
         with lock:
             if not (now.ask and unread) or ai_triage["running"]:
                 return
-            ai_triage.update(running=True, error="")
+            ai_triage.update(running=True, message="", error="")
         threading.Thread(target=_run_triage, args=(now,), daemon=True).start()
 
     def _run_triage(now: Workspace) -> None:
+        def report_progress(message: str) -> None:
+            with lock:
+                ai_triage["message"] = message
+
         try:
-            now.triage_ai()
+            now.triage_ai(report_progress)
         except ERRORS as err:
             with lock:
                 if spaces.get("now") is now:
@@ -165,6 +172,7 @@ def create_app(
             if approvals["count"] > 0:
                 raise review.ReviewError("An approval is in progress. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
+            trails[""] = Trail()
         threading.Thread(target=_open, args=(link,), daemon=True).start()
 
     def _open(link: str) -> None:
@@ -172,19 +180,25 @@ def create_app(
             with lock:
                 opening["message"] = message
 
+        with lock:
+            trail = trails[""] = Trail(report_progress)
         try:
-            opened = Workspace(link, ai_mode["now"], run_tests, report_progress, model=model)
+            opened = Workspace(link, ai_mode["now"], run_tests, trail, model=model)
             with lock:
+                for path in jobs:
+                    trails.pop(path, None)
                 jobs.clear()
                 spaces["now"] = opened
             with ai_probe:
                 if ai_found and ai_mod.pick(ai_mode["now"], ai_found) != opened.ai_status:
                     ai_found.clear()  # a login changed since the last check
         except ERRORS as error:
+            trail.fail()
             with lock:
                 opening["error"] = str(error)
         except Exception:
             app.logger.exception("Opening failed")
+            trail.fail()
             with lock:
                 opening["error"] = "The scan failed. The terminal running pqshift has the details."
         finally:
@@ -242,11 +256,19 @@ def create_app(
     def no_icon():
         return "", 204
 
+    def with_steps() -> tuple[dict, dict]:
+        """The opening project and the jobs, with the steps of those that run or failed. Call it with the lock held."""
+        def add(key: str, job: dict) -> dict:
+            return job | {"steps": trails[key].view() if key in trails and (job["running"] or job["error"]) else []}
+
+        return add("", opening), {path: add(path, job) for path, job in jobs.items()}
+
     @app.get("/api/state")
     def state():
         with lock:
-            opening_snap = dict(opening)
-            jobs_snap = {k: dict(v) for k, v in jobs.items()}
+            opening_snap, jobs_snap = with_steps()
+            running = opening["running"] or bool(approving) or any(job["running"] for job in jobs.values())
+            versions = tuple(sorted((path, trail.version) for path, trail in trails.items()))
             setup_snap = dict(ai_setup)
             login_snap = dict(ai_login)
             triage_snap = dict(ai_triage)
@@ -272,14 +294,15 @@ def create_app(
                 bool(now.ask),
                 now.project.run_tests,
                 tuple(sorted(ai_info.items())),
-                tuple(sorted(opening_snap.items())),
-                tuple((k, tuple(sorted(v.items()))) for k, v in sorted(jobs_snap.items())),
+                versions,
+                tuple((k, v) for k, v in sorted(opening_snap.items()) if k != "steps"),
+                tuple((path, tuple((k, v) for k, v in sorted(job.items()) if k != "steps")) for path, job in sorted(jobs_snap.items())),
                 tuple(sorted(setup_snap.items())),
                 tuple(sorted(login_snap.items())),
                 tuple(sorted(triage_snap.items())),
             )
             with lock:
-                if state_cache["key"] == cache_key and state_cache["body"] is not None:
+                if not running and state_cache["key"] == cache_key and state_cache["body"] is not None:
                     return app.response_class(state_cache["body"], mimetype="application/json")
             project = now.project
             ranked = now.ranked
@@ -323,9 +346,11 @@ def create_app(
     def job_list():
         ai_info = current_ai()
         with lock:
+            opening_snap, jobs_snap = with_steps()
             return jsonify(
-                jobs={k: dict(v) for k, v in jobs.items()},
-                opening=dict(opening),
+                jobs=jobs_snap,
+                opening=opening_snap,
+                approving={path: trail.view() for path, trail in approving.items()},
                 ai_setup=dict(ai_setup),
                 ai_login=dict(ai_login),
                 ai_triage=dict(ai_triage),
@@ -601,7 +626,7 @@ def create_app(
     def open_project():
         start_opening(_field("target"))
         with lock:
-            return jsonify(dict(opening)), 202
+            return jsonify(with_steps()[0]), 202
 
     @app.post("/api/draft")
     def draft():
@@ -616,8 +641,10 @@ def create_app(
                 raise review.ReviewError("A scan is running. Wait for it to finish.")
             if jobs.get(path, {}).get("running"):
                 raise review.ReviewError(f"A draft for {path} is already being written.")
+            if path in approving:
+                raise review.ReviewError(f"{path} is being approved. Wait for that to finish.")
             jobs[path] = {"running": True, "message": "Starting", "error": ""}
-            job_snap = dict(jobs[path])
+            job_snap = jobs[path] | {"steps": []}
         threading.Thread(target=_draft, args=(now, path, allow), daemon=True).start()
         return jsonify(job_snap), 202
 
@@ -627,9 +654,12 @@ def create_app(
                 if path in jobs:
                     jobs[path]["message"] = message
 
+        with lock:
+            trail = trails[path] = Trail(report_progress)
         try:
-            now.draft(path, allow, report_progress)
+            now.draft(path, allow, trail)
         except ERRORS as error:
+            trail.fail()
             with lock:
                 if path in jobs:
                     jobs[path]["error"] = str(error)
@@ -638,6 +668,7 @@ def create_app(
                 use_ai()
         except Exception:
             app.logger.exception("Drafting failed")
+            trail.fail()
             with lock:
                 if path in jobs:
                     jobs[path]["error"] = "Drafting failed. The terminal running pqshift has the details."
@@ -654,11 +685,18 @@ def create_app(
                 raise review.ReviewError("A scan is running. Wait for it to finish.")
             now = space()
             approvals["count"] += 1
+        path, trail = "", Trail()
         try:
-            now.approve(draft_id, reviewer, sha256)
+            path = now.reviews.get(draft_id)["path"]
+            trail.expect("check", "apply")
+            with lock:
+                approving[path] = trail
+            now.approve(draft_id, reviewer, sha256, trail)
         finally:
             with lock:
                 approvals["count"] -= 1
+                if approving.get(path) is trail:
+                    del approving[path]
         return jsonify(ok=True)
 
     @app.post("/api/reject")
@@ -691,6 +729,7 @@ def _draft_view(record: dict | None) -> dict | None:
     keep = (
         "id", "status", "created", "summary", "look_closely_at", "before_release", "checks",
         "attempts", "failures", "source", "after_sha256", "reviewer", "decided", "reason",
+        "steps",
     )
     return {k: record[k] for k in keep if k in record} | {
         "written_by": review.written_by(record), "diff": review.diff(record), "also": [edit["path"] for edit in record.get("edits", [])],
@@ -703,6 +742,7 @@ def _item(space: Workspace, item: ranking.Ranked, latest: dict | None) -> dict:
     return {
         "path": site.path, "score": item.score, "band": "Upgraded" if site.legacy_only else item.band,
         "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": display_step,
+        "becomes": drafter.becomes(site, space.project.policy) if site.draftable else [],
         "review_note": site.review_note, "action": site.action,
         "draftable": site.draftable, "upgraded": site.legacy_only, "tests": space.test_command(site.path) if site.draftable else "",
         "parts": [vars(part) for part in item.parts],
@@ -716,7 +756,7 @@ def _clean_item(space: Workspace, record: dict) -> dict:
     asset = space.project.asset(record["path"])
     return {
         "path": record["path"], "score": 0, "band": "Upgraded", "data": asset.data, "owner": asset.owner,
-        "algorithms": [], "step": "", "action": "", "draftable": False, "upgraded": True, "tests": "",
+        "algorithms": [], "becomes": [], "step": "", "action": "", "draftable": False, "upgraded": True, "tests": "",
         "parts": [], "findings": [], "draft": _draft_view(record),
     }
 
