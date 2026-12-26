@@ -29,7 +29,7 @@ def probe() -> AIStatus:
     if not exe:
         return AIStatus(
             "claude-code", "Claude Code", False, False,
-            message="Claude Code isn't installed. Get it from https://claude.com/claude-code, or set ANTHROPIC_API_KEY.",
+            message="Claude Code is not installed. Install it from https://claude.com/claude-code, or set ANTHROPIC_API_KEY.",
         )
     try:
         result = subprocess.run(
@@ -37,9 +37,9 @@ def probe() -> AIStatus:
             stdin=subprocess.DEVNULL, timeout=30,
         )
     except subprocess.TimeoutExpired:
-        return AIStatus("claude-code", "Claude Code", True, False, message="Timed out checking the Claude login.")
+        return AIStatus("claude-code", "Claude Code", True, False, message="Claude did not give its sign-in status in time.")
     except OSError as error:
-        return AIStatus("claude-code", "Claude Code", True, False, message=f"Could not start Claude Code: {error}")
+        return AIStatus("claude-code", "Claude Code", True, False, message=f"Claude Code did not start. {error}")
     try:
         login = json.loads(result.stdout)
         signed_in, account = bool(login["loggedIn"]), login.get("email") or ""
@@ -47,7 +47,7 @@ def probe() -> AIStatus:
         signed_in, account = True, ""  # older versions can't say, so let the first question find out
     return AIStatus(
         "claude-code", "Claude Code", True, signed_in, account if signed_in else "",
-        "" if signed_in else "Sign in to Claude (on the page, or with pqshift login --claude) to use it.",
+        "" if signed_in else "Sign in to Claude on the page, or use the command pqshift login --claude.",
     )
 
 
@@ -76,7 +76,7 @@ def ask_api(question: Question) -> dict:
                 elif event.type == "content_block_start" and event.content_block.type == "thinking":
                     question.listen("thinking", "\n\n")
                 elif event.type == "content_block_start" and event.content_block.type == "fallback":
-                    question.listen("again", "Another Claude model took over")
+                    question.listen("again", "A different Claude model continues the work")
             return stream.get_final_message()
 
     base_model = _model_for(question)
@@ -90,27 +90,27 @@ def ask_api(question: Question) -> dict:
                 reply = call(model)
                 break
             except anthropic.AuthenticationError as error:
-                raise ClaudeError("The Claude API rejected the credentials.") from error
+                raise ClaudeError("The Claude API did not accept the API key.") from error
             except anthropic.RateLimitError as error:
                 if delay is not None:
-                    question.listen("note", "The rate limit was reached, so pqshift is waiting to try again")
+                    question.listen("note", "The usage limit stopped AI. pqshift starts AI again automatically")
                     time.sleep(delay)
                     continue
                 if idx == len(models) - 1:
-                    raise ClaudeError("The Claude API rate limit was reached. Try again in a few minutes.") from error
+                    raise ClaudeError("The usage limit of the Claude API stopped AI. Start AI again after some minutes.") from error
             except anthropic.APIStatusError as error:
-                raise ClaudeError(f"The Claude API returned an error: {error.message}") from error
+                raise ClaudeError(f"The Claude API sent an error. {error.message}") from error
             except anthropic.APIConnectionError as error:
-                raise ClaudeError("Could not reach the Claude API.") from error
+                raise ClaudeError("pqshift cannot connect to the Claude API.") from error
         if reply is not None:
             break
     if reply.stop_reason != "end_turn":
-        raise ClaudeError(f"Claude stopped without a usable answer: {reply.stop_reason}.")
+        raise ClaudeError(f"Claude stopped and did not give an answer. Cause: {reply.stop_reason}.")
     text = next((b.text for b in reversed(reply.content) if b.type == "text"), "")
     try:
         return Reply(json.loads(text), reply.model, effort=question.effort)
     except (TypeError, ValueError):
-        raise ClaudeError("Claude's reply was not valid JSON.") from None
+        raise ClaudeError("The answer from Claude is not valid JSON.") from None
 
 
 def _model_used(usage, asked: str) -> str:
@@ -171,7 +171,7 @@ def ask_claude_code(question: Question) -> dict:
                     text=True, encoding="utf-8", errors="replace",
                 )
         except OSError as error:
-            raise ClaudeError(f"Could not start the Claude CLI: {error}") from error
+            raise ClaudeError(f"The Claude CLI did not start. {error}") from error
 
         def stop() -> None:
             late.set()
@@ -203,11 +203,11 @@ def ask_claude_code(question: Question) -> dict:
         with open(errors, encoding="utf-8", errors="replace") as stderr:
             said = stderr.read().strip()[-500:] or said.strip()
     if reply is None and late.is_set():
-        raise ClaudeError("Claude did not answer within 15 minutes.")
+        raise ClaudeError("Claude did not answer in 15 minutes.")
     if reply is None:
-        raise ClaudeError(f"The Claude CLI failed: {said or f'exit code {running.returncode}'}")
+        raise ClaudeError(f"The Claude CLI sent an error. {said or f'exit code {running.returncode}'}")
     if reply.get("is_error") or "structured_output" not in reply:
-        raise ClaudeError(f"The Claude CLI failed: {reply.get('result') or reply.get('subtype')}")
+        raise ClaudeError(f"The Claude CLI sent an error. {reply.get('result') or reply.get('subtype')}")
     return Reply(reply["structured_output"], _model_used(reply.get("modelUsage"), _model_for(question)), effort=question.effort)
 
 

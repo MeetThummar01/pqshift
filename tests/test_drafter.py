@@ -39,7 +39,7 @@ def test_it_gives_up_after_three_attempts(project):
 
 def test_it_will_not_draft_when_the_tests_already_fail(project):
     (project.root / "test_vault.py").write_text("def test_no():\n    assert False\n")
-    with pytest.raises(drafter.DraftError, match="already fail"):
+    with pytest.raises(drafter.DraftError, match="already show errors"):
         drafter.write_draft(project.with_tests(True), site_of(project), RSA_VAULT, lambda q: pytest.fail("asked"), "test")
 
 

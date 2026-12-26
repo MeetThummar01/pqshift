@@ -57,18 +57,18 @@ def test_the_model_is_recorded_with_the_draft_and_the_decision(project, capsys):
         time.sleep(0.05)
     assert client.get("/api/state").get_json()["items"][0]["draft"]["written_by"] == line
     # Drafts saved before this was recorded say so
-    assert review.written_by({"source": "Claude API"}) == "Claude API · model not recorded"
+    assert review.written_by({"source": "Claude API"}) == "Claude API · model not known"
 
 
 def test_nothing_is_applied_without_a_name_or_the_reviewed_code(saved):
     project, reviews, record = saved
     with pytest.raises(review.ReviewError, match="name"):
         reviews.approve(record["id"], "  ", record["after_sha256"])
-    with pytest.raises(review.ReviewError, match="not the one you reviewed"):
+    with pytest.raises(review.ReviewError, match="not the new code that you examined"):
         reviews.approve(record["id"], "Priya", "0" * 64)
     path = reviews.drafts_dir / f"{record['id']}.json"
     path.write_text(json.dumps({**record, "after": PQC_VAULT + "\n# swapped\n"}))
-    with pytest.raises(review.ReviewError, match="not the one you reviewed"):
+    with pytest.raises(review.ReviewError, match="not the new code that you examined"):
         reviews.approve(record["id"], "Priya", record["after_sha256"])
     assert current(project) == RSA_VAULT
 
@@ -76,7 +76,7 @@ def test_nothing_is_applied_without_a_name_or_the_reviewed_code(saved):
 def test_nothing_is_applied_if_the_source_changed(saved):
     project, reviews, record = saved
     (project.root / "app/vault.py").write_bytes((RSA_VAULT + "# newer\n").encode())
-    with pytest.raises(review.ReviewError, match="has changed"):
+    with pytest.raises(review.ReviewError, match="changed after AI wrote"):
         reviews.approve(record["id"], "Priya", record["after_sha256"])
     assert current(project).endswith("# newer\n")
 
@@ -84,7 +84,7 @@ def test_nothing_is_applied_if_the_source_changed(saved):
 def test_approval_tests_again_and_stops_if_another_file_broke_it(saved):
     project, reviews, record = saved
     (project.root / "test_vault.py").write_text("def test_no():\n    assert False\n")
-    with pytest.raises(review.ReviewError, match="Nothing was changed"):
+    with pytest.raises(review.ReviewError, match="Your code did not change"):
         reviews.approve(record["id"], "Priya", record["after_sha256"])
     assert current(project) == RSA_VAULT
     assert reviews.get(record["id"])["status"] == "failed"
@@ -215,7 +215,7 @@ def test_docker_host_headers_workspace_confinement_and_home_isolation(tmp_path, 
     outside = tmp_path / "outside"
     outside.mkdir()
     monkeypatch.setenv("PQSHIFT_WORKSPACE_ROOT", str(ws_root))
-    with pytest.raises(target.TargetError, match="Only folders under"):
+    with pytest.raises(target.TargetError, match="can open only a folder in"):
         target.open_project(str(outside))
     assert target.open_project(str(ws_root)).root == ws_root.resolve()
 
@@ -239,7 +239,7 @@ def test_docker_host_headers_workspace_confinement_and_home_isolation(tmp_path, 
     assert loaded.state_dir.is_relative_to(ext_state.resolve())
 
     # review._safe_target rejects traversal outside project root
-    with pytest.raises(review.ReviewError, match="outside the project"):
+    with pytest.raises(review.ReviewError, match="is not in the project"):
         review._safe_target(project.root, "../outside.py")
 
 
@@ -279,7 +279,7 @@ def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypat
         return orig_replace(path, text)
 
     monkeypatch.setattr(review, "_replace", fail_second)
-    with pytest.raises(review.ReviewError, match="Could not write changes"):
+    with pytest.raises(review.ReviewError, match="cannot write the changes"):
         reviews.approve(record["id"], "Priya", record["after_sha256"])
     assert (project.root / "pyproject.toml").read_text() == "[project]\nname = 'x'\n"
     assert current(project) == RSA_VAULT

@@ -261,7 +261,7 @@ def test_antigravity_acp_isolation_models_and_repair(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_ACP_MODE", "bad_schema_once")
     assert antigravity.ask_antigravity(q_strong)["summary"] == "ok"
     monkeypatch.setenv("FAKE_ACP_MODE", "always_bad")
-    with pytest.raises(ai.AIError, match="expected JSON format"):
+    with pytest.raises(ai.AIError, match="incorrect format"):
         antigravity.ask_antigravity(q_strong)
 
     # Free plan falls back cleanly to Helium without failing
@@ -291,18 +291,18 @@ def test_antigravity_acp_isolation_models_and_repair(tmp_path, monkeypatch):
 
     # Permission request is denied (cancelled), and tool attempts (even stalled) fail closed fast
     monkeypatch.setenv("FAKE_ACP_MODE", "perm_ask")
-    with pytest.raises(ai.AIError, match="disallowed tool call"):
+    with pytest.raises(ai.AIError, match="tried to use a tool"):
         antigravity.ask_antigravity(q_strong)
     assert json.loads(log.read_text(encoding="utf-8"))["perm_outcome"] == "cancelled"
 
     monkeypatch.setenv("FAKE_ACP_MODE", "tool_stall")
-    with pytest.raises(ai.AIError, match="disallowed tool call"):
+    with pytest.raises(ai.AIError, match="tried to use a tool"):
         antigravity.ask_antigravity(q_strong)
 
     # Handshake timeout turns into a clear AIError rather than blank OSError
     monkeypatch.setenv("FAKE_ACP_MODE", "hang_init")
     monkeypatch.setattr(antigravity, "PROBE_TIMEOUT", 0.3)
-    with pytest.raises(ai.AIError, match="timed out"):
+    with pytest.raises(ai.AIError, match="did not start in time"):
         antigravity.ask_antigravity(q_strong)
 
 

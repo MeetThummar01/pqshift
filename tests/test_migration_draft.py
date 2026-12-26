@@ -216,7 +216,7 @@ def test_migrate_draft_preconditions_and_prompt_never_reads_fixtures(tmp_path, m
 
     # Non-upgraded file must be refused
     space = Workspace(str(bank), ai="auto")
-    with pytest.raises(review.ReviewError, match="upgraded"):
+    with pytest.raises(review.ReviewError, match="is not upgraded"):
         space.migrate_draft("bank/kyc.py")
 
     # stored = false file must be refused (even if upgraded)

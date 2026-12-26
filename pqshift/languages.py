@@ -23,7 +23,7 @@ PYTHON = Language("Python", "the `cryptography` package, version 49 or newer", "
 
 NODE = Language(
     "JavaScript or TypeScript",
-    "Node.js 24.7 or newer, which has both built in, or the `@noble/post-quantum` package",
+    "Node.js 24.7 or newer, or the `@noble/post-quantum` package",
     """\
 Node.js 24.7+ has these in `node:crypto`:
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ml-kem-768')   // also 'ml-kem-1024'
@@ -53,7 +53,7 @@ Bouncy Castle's KEMGenerateSpec and KEMExtractSpec with KeyGenerator.getInstance
 Java 25+ has HKDF as javax.crypto.KDF. Before that, use HMAC-SHA256 by hand (RFC 5869) or Bouncy Castle's HKDFBytesGenerator."""
 
 JAVA = Language(
-    "Java", "Java 24 or newer, which has both built in, or Bouncy Castle 1.87 on Java 17 or 21", _JVM_API,
+    "Java", "Java 24 or newer, or Bouncy Castle 1.87 on Java 17 or 21", _JVM_API,
     r"^\s*(?:public|protected)\s+[^=;{]*?\b(\w+)\s*\(|^\s*public\s+(?:\w+\s+)*(?:class|interface|enum|record)\s+(\w+)",
     r"Runtime\.getRuntime|ProcessBuilder|\bnew\s+(?:File|URL|Socket)\w*\s*\(|Class\.forName|Files\.\w+\s*\(",
 )
@@ -63,7 +63,7 @@ KOTLIN = Language(
     JAVA.risky.replace(r"\bnew\s+", ""),
 )
 GO = Language(
-    "Go", "Go 1.24 or newer for encryption and Go 1.27 or newer for signatures, both in the standard library",
+    "Go", "Go 1.24 or newer for encryption, or Go 1.27 or newer for signatures",
     """\
 Go 1.24+ has crypto/mlkem:
   dk, err := mlkem.GenerateKey768(); ek := dk.EncapsulationKey(); sharedKey, ciphertext := ek.Encapsulate()
@@ -93,7 +93,7 @@ Some members carry the experimental warning SYSLIB5006. On older .NET use Bouncy
     r"Process\.Start|\bFile\.\w+\s*\(|new\s+HttpClient|DllImport|Assembly\.Load",
 )
 PHP = Language(
-    "PHP", "a PHP extension such as `paragonie/ext-pqcrypto`, because PHP's own openssl functions can't do ML-KEM yet",
+    "PHP", "a PHP extension such as `paragonie/ext-pqcrypto`",
     """\
 PHP core has no ML-KEM call yet. The usual choices are the extension paragonie/ext-pqcrypto or a small service next to PHP that \
 does the ML-KEM or ML-DSA step. If you aren't certain of a class or function name, put it behind one small interface in this file \
@@ -102,7 +102,7 @@ and say so in look_closely_at.""",
     _SHELL + r"|\bfile_(?:get|put)_contents\s*\(|\bcurl_\w+\s*\(|\bunserialize\s*\(|\binclude|\brequire",
 )
 RUBY = Language(
-    "Ruby", "the `openssl` gem built against OpenSSL 3.5, or the `pq_crypto` gem",
+    "Ruby", "the `openssl` gem with OpenSSL 3.5, or the `pq_crypto` gem",
     """\
 With OpenSSL 3.5 the openssl gem can generate keys by name: OpenSSL::PKey.generate_key("ML-DSA-65"), key.sign(nil, data) and \
 key.verify(nil, signature, data). For ML-KEM the pq_crypto gem offers key generation, encapsulate and decapsulate. If you aren't certain \
@@ -120,7 +120,7 @@ of a call, say so in look_closely_at. Use the hkdf and aes-gcm crates for the re
     r"\bunsafe\b|std::process|std::fs|std::net|Command::new",
 )
 SWIFT = Language(
-    "Swift", "iOS 26 or macOS 26, where CryptoKit has both built in",
+    "Swift", "CryptoKit on iOS 26 or macOS 26",
     """\
 CryptoKit on iOS 26 and macOS 26 has MLKEM768.PrivateKey(), publicKey.encapsulate() returning sharedSecret and encapsulated, \
 privateKey.decapsulate(_:), MLDSA65.PrivateKey(), signature(for:) and publicKey.isValidSignature(_:for:). Keep an #available check for \

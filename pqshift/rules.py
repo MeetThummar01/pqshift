@@ -26,16 +26,16 @@ OTHER_PROBLEMS = re.compile(
 )
 
 WAITING = [
-    (r"^webauthn-", "Browsers, phones and security keys must support post-quantum passkeys first."),
-    (r"^(?:codesign-|ci-codesign|ci-jarsigner)", "Apple, Google, Microsoft or the package host decide how apps are signed."),
-    (r"^(?:ci-|sc-|cicd-)", "The build signing tool must support ML-DSA first."),
+    (r"^webauthn-", "First, browsers, phones and security keys must have post-quantum passkeys."),
+    (r"^(?:codesign-|ci-codesign|ci-jarsigner)", "Apple, Google, Microsoft or the package host controls app signatures."),
+    (r"^(?:ci-|sc-|cicd-)", "First, the signature tool for the build must have ML-DSA."),
     (r"^(?:pem-cert|cert-signature|k8s-certmanager|spire-|mesh-|vault-pki|cfn-acm|java-x509|keystore-)",
-     "Certificate authorities and everything that checks these certificates must support ML-DSA first."),
-    (r"^(?:dnssec-|dkim-)", "Mail and domain name providers must support post-quantum keys first."),
-    (r"^ssh-", "OpenSSH already protects connections with a hybrid key exchange. Its post-quantum login keys aren't ready yet."),
-    (r"^(?:secp256k1-|sol-|cairo-)", "The blockchain sets this algorithm, so its own upgrade has to come first."),
-    (r"^jwk-", "Everyone who reads this published key must accept ML-DSA first."),
-    (r"^pem-(?:public-key|pgp-message)", "The owner of this public key has to issue a new one."),
+     "First, certificate authorities and all users of these certificates must have ML-DSA."),
+    (r"^(?:dnssec-|dkim-)", "First, mail and domain name providers must have post-quantum keys."),
+    (r"^ssh-", "OpenSSH has a hybrid key exchange for connections. It does not have post-quantum login keys."),
+    (r"^(?:secp256k1-|sol-|cairo-)", "The blockchain controls this algorithm. First, the blockchain must change."),
+    (r"^jwk-", "First, all users of this public key must have ML-DSA."),
+    (r"^pem-(?:public-key|pgp-message)", "The owner of this public key must make a new key."),
 ]
 SETTINGS = re.compile(
     r"^(?:runtime-|proxy-|tls-|mq-|net-|tf-|cfn-|bicep-|cloudformation-|ansible-|pulumi-|vault-|k8s-|db-|secrets-|grpc-|.*-tls-legacy-version)"
@@ -104,7 +104,7 @@ def mistaken(rule: str, snippet: str) -> bool:
 def action(rule: str) -> tuple[str, str]:
     """Return who can fix this and, when it's someone else, why."""
     if SAVED_KEY.match(rule):
-        return KEY, "A private key is saved in the code, where anyone with the repository can read it."
+        return KEY, "The code contains a private key. All users of the repository can read it."
     if SETTINGS.match(rule) and not rule.startswith(("vault-pki", "cfn-acm", "k8s-certmanager")):
         return SETTING, ""
     for pattern, reason in WAITING:

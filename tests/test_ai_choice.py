@@ -124,7 +124,7 @@ def test_claude_code_can_only_be_used_when_signed_in(fake_claude, monkeypatch):
     assert ai.resolve("claude")[2] is claude.ask_api
     monkeypatch.delenv("ANTHROPIC_API_KEY")
     monkeypatch.setattr(shutil, "which", lambda cmd, **kw: None)
-    assert ai.resolve("claude-code")[2] is None and "isn't installed" in claude.probe().message
+    assert ai.resolve("claude-code")[2] is None and "is not installed" in claude.probe().message
 
 
 def test_signing_in_to_claude_on_the_page(fake_claude, project, monkeypatch):
@@ -143,7 +143,7 @@ def test_signing_in_to_claude_on_the_page(fake_claude, project, monkeypatch):
     for _ in range(2):
         assert page.post("/api/ai/login/code", code="good").status_code == 200
         again = page.wait(waiting)["ai_login"]
-        assert "whole code" in again["error"] and again["auth_url"] and again["running"]
+        assert "Copy all of the code" in again["error"] and again["auth_url"] and again["running"]
     assert page.post("/api/ai/login/code", code="good#code").status_code == 200
     done = page.wait(lambda jobs: not jobs["ai_login"]["running"] and not jobs["ai_triage"]["running"])
     assert done["ai_login"]["phase"] == "done" and not done["ai_login"]["error"]
@@ -197,7 +197,7 @@ def test_a_login_that_expires_while_drafting_shows_on_the_page(fake_claude, proj
 
 def test_claude_that_is_not_installed(monkeypatch):
     refused = Page().post("/api/ai/login", provider="claude")
-    assert refused.status_code == 409 and "isn't installed" in refused.get_json()["error"]
+    assert refused.status_code == 409 and "is not installed" in refused.get_json()["error"]
 
 
 def test_only_claude_links_are_shown():

@@ -49,7 +49,7 @@ def test_milestones_accepts_custom_iso_dates(tmp_path):
     "snippet, message",
     [
         ('milestones = "bad"\n', "[milestones] must be a table."),
-        ('[milestones]\nextra = "2028-01-01"\n', "Unknown setting in [milestones]"),
+        ('[milestones]\nextra = "2028-01-01"\n', "[milestones] has an unknown setting"),
         ('[milestones]\npriority_deadline = 20281231\n', "milestones.priority_deadline"),
         ('[milestones]\npriority_deadline = "2028-13-40"\n', "milestones.priority_deadline"),
         ('[milestones]\nfinal_deadline = "not-a-date"\n', "milestones.final_deadline"),
@@ -152,7 +152,7 @@ def test_plan_markdown_includes_proposed_rbi_milestones_section(tmp_path):
     report = Report(sites=[r.site for r in ranked], files=2, seconds=0.5)
     md = plan.write(project, ranked, report, today=date(2026, 12, 26))
     assert "Proposed RBI milestones (not final rules)" in md
-    assert "Proposal (not final rules)" in md
+    assert "They are not final rules." in md
     assert "2028-12-31" in md
     assert "2029-12-31" in md
     assert "High-priority systems" in md
@@ -167,7 +167,7 @@ def test_cli_scan_shows_proposed_milestones_notice_and_statuses(capsys):
     code = cli.main(["scan", str(ROOT / "sample_bank"), "--ai", "off"])
     assert code == 0
     out = capsys.readouterr().out
-    assert "Proposal (not final rules)" in out
+    assert "They are not final rules." in out
     assert "2028-12-31" in out
     assert "2029-12-31" in out
     assert "High-priority systems" in out
@@ -203,7 +203,7 @@ def test_api_state_includes_milestones_shape_and_ui_avoids_innerhtml(project):
             assert key in entry
 
     js = {file.name: file.read_text(encoding="utf-8") for file in (ROOT / "pqshift" / "web" / "static").glob("*.js")}
-    assert {"app.js", "dom.js", "steps.js", "ai.js", "list.js", "thread.js", "diff.js"} <= set(js)
+    assert {"app.js", "dom.js", "steps.js", "ai.js", "card.js", "you.js", "work.js", "status.js", "sheet.js", "diff.js"} <= set(js)
     for text in js.values():  # code and AI text must never be parsed as HTML
         assert not any(way in text for way in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"))
-    assert 'id: "milestones"' in js["list.js"] and "ms.notice" in js["list.js"]
+    assert 'id: "milestones"' in js["status.js"] and "ms.notice" in js["status.js"]

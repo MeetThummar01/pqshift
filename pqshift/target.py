@@ -43,7 +43,7 @@ def open_project(target: str, run_tests: bool | None = None, progress=lambda mes
     """
     target = target.strip().strip('"')
     if not target:
-        raise TargetError("Give a folder or a GitHub link.")
+        raise TargetError("Enter a folder or a GitHub link.")
     link = GITHUB.match(target)
     if link and not Path(target).exists():
         owner, repo, branch, subdir = link.groups()
@@ -53,20 +53,20 @@ def open_project(target: str, run_tests: bool | None = None, progress=lambda mes
         if subdir:
             sub = (project.root / subdir.strip("/")).resolve()
             if not sub.is_relative_to(project.root) or not sub.exists():
-                raise TargetError(f"{subdir} does not exist in {owner}/{repo}.")
+                raise TargetError(f"{owner}/{repo} does not contain {subdir}.")
             return replace(project, source=(subdir.strip("/"),))
         return project
     root = Path(target).expanduser()
     if not root.is_dir():
-        extra = " In Docker, mount the folder at /workspace or paste a GitHub link." if in_docker() else ""
-        raise TargetError(f"{target} is not a folder or a GitHub link such as https://github.com/owner/project.{extra}")
+        extra = " In Docker, mount the folder at /workspace or enter a GitHub link." if in_docker() else ""
+        raise TargetError(f"{target} is not a folder or a GitHub link. An example of a link is https://github.com/owner/project.{extra}")
     resolved = root.resolve()
     ours = resolved == SAMPLE
     workspace_root = os.environ.get("PQSHIFT_WORKSPACE_ROOT", "").strip()
     if workspace_root and not ours:
         allowed = Path(workspace_root).resolve()
         if not resolved.is_relative_to(allowed):
-            raise TargetError(f"Only folders under {allowed}, the sample bank, or GitHub links can be opened in this container.")
+            raise TargetError(f"This container can open only a folder in {allowed}, the sample bank or a GitHub link.")
     return config.load(resolved, run_tests=ours if run_tests is None else run_tests)
 
 
@@ -77,13 +77,13 @@ def diff_project(target: str) -> str:
         raise TargetError(f"{project.root} is not a git repository.")
     res = _git("-C", str(project.root), "diff", "--no-ext-diff")
     if res.returncode:
-        raise TargetError(res.stderr.strip() or "Could not run git diff.")
+        raise TargetError(res.stderr.strip() or "Git cannot compare the files.")
     return res.stdout
 
 
 def _safe_branch(branch: str) -> str:
     if branch and (branch.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in branch)):
-        raise TargetError(f"Invalid branch name {branch!r}.")
+        raise TargetError(f"This branch name is incorrect: {branch!r}.")
     return branch
 
 
@@ -91,12 +91,12 @@ def reset_cached_repo(target: str) -> Path:
     """Discard approved edits in a cached GitHub clone and sync it back to upstream."""
     link = GITHUB.match(target.strip().strip('"'))
     if not link:
-        raise TargetError("Reset only applies to cached GitHub links.")
+        raise TargetError("You can use reset only for a GitHub link.")
     owner, repo, branch, _ = link.groups()
     branch = _safe_branch(branch or "")
     code = _repo_dir(owner, repo, branch) / "code"
     if not (code / ".git").is_dir():
-        raise TargetError(f"No cached copy found for {owner}/{repo}.")
+        raise TargetError(f"pqshift does not have a copy of {owner}/{repo}.")
     args = ["-C", str(code), "fetch", "-q", "--depth", "1", "origin", "--", branch or "HEAD"]
     if _git(*args, timeout=CLONE_TIMEOUT).returncode == 0:
         _git("-C", str(code), "reset", "-q", "--hard", "FETCH_HEAD")
@@ -116,9 +116,9 @@ def _git(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
             encoding="utf-8", errors="replace", timeout=timeout,
         )
     except FileNotFoundError:
-        raise TargetError("Git is needed to download a project from GitHub.") from None
+        raise TargetError("Git is necessary to download a project from GitHub. Install Git.") from None
     except subprocess.TimeoutExpired:
-        raise TargetError(f"The download did not finish within {timeout // 60} minutes.") from None
+        raise TargetError(f"The download did not complete in {timeout // 60} minutes.") from None
 
 
 def _download(owner: str, repo: str, code: Path, progress, branch: str = "") -> None:
@@ -142,5 +142,5 @@ def _download(owner: str, repo: str, code: Path, progress, branch: str = "") -> 
     result = _git(*cmd, timeout=CLONE_TIMEOUT)
     if result.returncode:
         reason = result.stderr.strip().splitlines()[-1:] or ["unknown error"]
-        raise TargetError(f"Could not download {owner}/{repo}: {reason[0]}")
+        raise TargetError(f"pqshift cannot download {owner}/{repo}. {reason[0]}")
     partial.rename(code)

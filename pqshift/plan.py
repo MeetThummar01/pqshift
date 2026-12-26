@@ -35,12 +35,12 @@ def headline(ranked: list[Ranked], report: Report) -> str:
     code = [r for r in todo if not r.site.connection]
     if not todo:
         if report.waiting:
-            return "Nothing here is yours to fix yet. Some parts wait for other organisations."
-        return "The scan found nothing to upgrade. This project's code doesn't use RSA or ECC, and no version file points to an unprotected connection."
+            return "You cannot change these files now. Other companies must change first."
+        return "The scan found no old encryption. The code does not use RSA or ECC, and the version files show no connection without protection."
     if not code:
-        return "No RSA or ECC in the code itself. The work is in how the project connects to other systems."
+        return "The code does not use RSA or ECC. Only the connections to other systems must change."
     bands = Counter(r.band for r in todo)
-    return f"{len(todo)} to fix: " + ", ".join(f"{bands[b]} {b.lower()}" for b in ("Fix now", "Fix next", "Plan") if bands[b]) + "."
+    return f"{len(todo)} to change: " + ", ".join(f"{bands[b]} {b.lower()}" for b in ("Fix now", "Fix next", "Plan") if bands[b]) + "."
 
 
 def write(

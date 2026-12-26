@@ -107,11 +107,11 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
         return entry
     npm = shutil.which("npm")
     if not npm:
-        raise ScanError("Node.js 20 or newer is needed. Install it from https://nodejs.org and try again.")
+        raise ScanError("Node.js 20 or newer is necessary. Install it from https://nodejs.org. Then do the scan again.")
     with _qscan_lock:
         if entry.is_file():
             return entry
-        progress("Installing the scanner, once")
+        progress("pqshift installs the scanner. This occurs only one time.")
         folder.parent.mkdir(parents=True, exist_ok=True)
         staging = folder.with_name(f".qscan-{version}-{secrets.token_hex(4)}")
         staging.mkdir(parents=True, exist_ok=True)
@@ -125,7 +125,7 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
             )
             staged_entry = staging / "node_modules/@quantakrypto/qscan/dist/cli.js"
             if result.returncode or not staged_entry.is_file():
-                raise ScanError(f"Could not install qScan: {result.stderr.strip()[-400:]}")
+                raise ScanError(f"pqshift cannot install the scanner. {result.stderr.strip()[-400:]}")
             if folder.exists():
                 shutil.rmtree(folder, ignore_errors=True)
             os.replace(staging, folder)
@@ -138,13 +138,13 @@ def run_qscan(root: Path, source: tuple[str, ...], progress: Callable[[str], Non
     """Scan folders or single files under root and return qScan's findings, unchanged."""
     node = shutil.which("node")
     if not node:
-        raise ScanError("Node.js 20 or newer is needed. Install it from https://nodejs.org and try again.")
+        raise ScanError("Node.js 20 or newer is necessary. Install it from https://nodejs.org. Then do the scan again.")
     entry = qscan_path(progress)
     findings = []
     for folder in source:
         target = root / folder
         if not target.exists():
-            raise ScanError(f"The source folder {folder} does not exist in {root}.")
+            raise ScanError(f"{root} does not contain the source folder {folder}.")
         # A project can't switch off its own checks with a qScan config file.
         try:
             result = subprocess.run(
@@ -152,10 +152,10 @@ def run_qscan(root: Path, source: tuple[str, ...], progress: Callable[[str], Non
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
             )
         except subprocess.TimeoutExpired:
-            raise ScanError("The scan did not finish within 10 minutes. Try one folder of the project.") from None
+            raise ScanError("The scan did not complete in 10 minutes. Open only one folder of the project.") from None
         # Exit 1 means "found something". Anything above that is a real failure.
         if result.returncode > 1:
-            raise ScanError(f"qScan failed: {result.stderr.strip() or result.returncode}")
+            raise ScanError(f"The scan did not complete. {result.stderr.strip() or result.returncode}")
         try:
             report = json.loads(result.stdout)
         except json.JSONDecodeError:
@@ -346,7 +346,7 @@ def scan(project: Project) -> list[Site]:
 def survey(project: Project, progress: Callable[[str], None] = lambda message: None) -> Report:
     """Scan the whole project."""
     started = time.monotonic()
-    progress("Looking for RSA, ECC and other classical crypto")
+    progress("pqshift looks for RSA, ECC and other old encryption")
     files = list(_walk(project.root, project.source))
     progress(f"Reading {len(files)} files")
     with ThreadPoolExecutor(9) as pool:

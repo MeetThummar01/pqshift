@@ -58,7 +58,15 @@ class AIStatus:
     standing_in_for: str = ""  # the chosen AI, when it isn't signed in and this one is used instead
 
 
-OFF = AIStatus("off", "no AI", False, False, message="AI is turned off.")
+OFF = AIStatus("off", "no AI", False, False, message="AI is off.")
+
+# Everything AI writes for people is shown on the page, so it follows the same writing standard as the page.
+STE = (
+    "Write all text for people in ASD-STE100 Simplified Technical English. Use a maximum of 20 words in each sentence. "
+    "Give one idea in each sentence. Use the active voice and the simple present, past or future tense. Start an instruction with its verb. "
+    "Use articles (a, an, the). Do not use contractions, -ing verb forms, semicolons, em dashes, idioms or words with the same meaning for "
+    "one thing. Prefer simple words: use, not utilize. Keep names of code, algorithms and files as they are."
+)
 
 
 def side(name: str) -> str:
@@ -95,7 +103,7 @@ def prefer(name: str) -> None:
         temporary.write_text(json.dumps({**_settings(), "ai": name}, indent=2) + "\n", encoding="utf-8")
         os.replace(temporary, path)
     except OSError as error:
-        raise AIError(f"Could not save your choice: {error}") from error
+        raise AIError(f"pqshift cannot save your selection. {error}") from error
 
 
 def _check(name: str) -> AIStatus:
@@ -108,7 +116,7 @@ def _check(name: str) -> AIStatus:
     if name == "api" or (name == "claude" and has_key):
         return AIStatus(
             "api", "Claude API", True, has_key,
-            message="" if has_key else "Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN to use the Claude API.",
+            message="" if has_key else "To use the Claude API, set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN.",
         )
     return claude.probe()
 

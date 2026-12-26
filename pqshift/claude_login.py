@@ -26,7 +26,7 @@ class ClaudeLoginSession(antigravity.LoginSession):
     cli = "Claude Code"
     url_pattern = re.compile(r"https://claude\.(?:ai|com)/[^\s\"'<>\x00-\x1f\x7f]*oauth/authorize\?[^\s\"'<>\x00-\x1f\x7f]+")
     url_hosts = URL_HOSTS
-    link_text = "Open the Claude link, sign in, then paste the code it shows you."
+    link_text = "Open the Claude link and sign in. Then enter the code that Claude shows."
     try_again = "look like the full code"
 
     def _subargs(self) -> tuple[str, ...]:
@@ -42,7 +42,7 @@ class ClaudeLoginSession(antigravity.LoginSession):
         clean = antigravity.ANY_HTTP_URL.sub("[sign-in link]", antigravity.ANSI_ESCAPE.sub("", text)).strip()
         if FAILED in clean:
             return clean.rsplit(FAILED, 1)[1].strip()
-        return "Claude sign-in did not complete. Start again."
+        return "The Claude sign-in did not complete. Start it again."
 
 
 def login() -> AIStatus:
@@ -50,10 +50,10 @@ def login() -> AIStatus:
     try:
         done = subprocess.run([find(), "auth", "login"], timeout=antigravity.LOGIN_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise AIError("Claude sign-in timed out after 5 minutes.") from None
+        raise AIError("The Claude sign-in did not complete in 5 minutes.") from None
     except OSError as error:
-        raise AIError(f"Could not start Claude Code: {error}") from error
+        raise AIError(f"Claude Code did not start. {error}") from error
     status = claude.probe()
     if done.returncode != 0 or not status.logged_in:
-        raise AuthRequiredError("Claude sign-in did not complete.")
+        raise AuthRequiredError("The Claude sign-in did not complete.")
     return status

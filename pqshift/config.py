@@ -104,7 +104,7 @@ def _iso_date(value, where: str) -> date:
 def _asset(entry: dict) -> Asset:
     path = entry.get("path")
     if not path:
-        raise ConfigError("Every [[asset]] needs a path.")
+        raise ConfigError("Each [[asset]] must have a path.")
     years = entry.get("protect_years")
     if type(years) is not int or years < 0:
         raise ConfigError(f"protect_years for {path} must be a whole number, 0 or more.")
@@ -140,9 +140,9 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
     except FileNotFoundError:
         raw = {}
     except UnicodeDecodeError:
-        raise ConfigError(f"{path} is not UTF-8 text.") from None
+        raise ConfigError(f"{path} is not a UTF-8 text file.") from None
     except tomllib.TOMLDecodeError as error:
-        raise ConfigError(f"{path} is not valid TOML: {error}") from None
+        raise ConfigError(f"{path} is not a correct TOML file: {error}") from None
 
     project = raw.get("project", {})
     if not isinstance(project, dict):
@@ -150,7 +150,7 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
     for key in ("source", "test_command"):
         value = project.get(key, [])
         if not isinstance(value, list) or not all(isinstance(part, str) for part in value):
-            raise ConfigError(f"[project] {key} must be a list of strings.")
+            raise ConfigError(f"[project] {key} must be a list of text values.")
     source = tuple(project.get("source") or ["."])
     for folder in source:
         if not (root / folder).resolve().is_relative_to(root):
@@ -161,7 +161,7 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
     try:
         policy = Policy(**raw_policy)
     except TypeError as error:
-        raise ConfigError(f"Unknown setting in [policy]: {error}") from None
+        raise ConfigError(f"[policy] has an unknown setting: {error}") from None
     _one_of(policy.encryption, ENCRYPTION, "policy.encryption")
     _one_of(policy.signatures, SIGNATURES, "policy.signatures")
     if type(policy.quantum_year) is not int or policy.quantum_year < 2000:
@@ -175,7 +175,7 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         raise ConfigError("[milestones] must be a table.")
     unknown_milestones = set(raw_milestones) - {"priority_deadline", "final_deadline"}
     if unknown_milestones:
-        raise ConfigError(f"Unknown setting in [milestones]: {', '.join(sorted(unknown_milestones))}.")
+        raise ConfigError(f"[milestones] has an unknown setting: {', '.join(sorted(unknown_milestones))}.")
     milestones = Milestones(
         priority_deadline=_iso_date(
             raw_milestones.get("priority_deadline", Milestones.priority_deadline),
@@ -187,7 +187,7 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         ),
     )
     if milestones.priority_deadline > milestones.final_deadline:
-        raise ConfigError("milestones.priority_deadline must be on or before milestones.final_deadline.")
+        raise ConfigError("milestones.priority_deadline must not be after milestones.final_deadline.")
     raw_assets = raw.get("asset", [])
     if not isinstance(raw_assets, list) or not all(isinstance(entry, dict) for entry in raw_assets):
         raise ConfigError("[[asset]] entries must be tables.")

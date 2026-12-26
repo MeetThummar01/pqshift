@@ -55,7 +55,7 @@ def fingerprint(record: dict) -> str:
 
 def written_by(record: dict) -> str:
     """Who wrote a draft, in one line. Works on drafts and on log entries."""
-    model = record.get("model_name") or record.get("model") or "model not recorded"
+    model = record.get("model_name") or record.get("model") or "model not known"
     effort = f"{record['effort']} effort" if record.get("effort") else ""
     return " · ".join(filter(None, (record.get("source", ""), model, effort)))
 
@@ -64,13 +64,13 @@ def read_source(project: Project, path: str) -> str:
     """Read a source file exactly as stored, including its line endings."""
     file = (project.root / path).resolve()
     if not file.is_relative_to(project.root):
-        raise ReviewError(f"{path} is outside the project.")
+        raise ReviewError(f"{path} is not in the project.")
     try:
         return file.read_bytes().decode("utf-8")
     except UnicodeDecodeError:
-        raise ReviewError(f"{path} is not UTF-8 text, so pqshift can't edit it safely.") from None
+        raise ReviewError(f"{path} is not UTF-8 text. pqshift cannot change it safely.") from None
     except OSError as error:
-        raise ReviewError(f"Could not read {path}: {error.strerror}.") from None
+        raise ReviewError(f"pqshift cannot read {path}. {error.strerror}.") from None
 
 
 def _now() -> str:
@@ -139,7 +139,7 @@ class Reviews:
     def get(self, draft_id: str) -> dict:
         path = self.drafts_dir / f"{draft_id}.json"
         if not re.fullmatch(r"[0-9a-f-]+", draft_id) or not path.is_file():
-            raise ReviewError(f"There is no draft {draft_id}.")
+            raise ReviewError(f"The new code {draft_id} is not available.")
         with _lock:
             return json.loads(path.read_text(encoding="utf-8"))
 
@@ -223,17 +223,17 @@ class Reviews:
         private_key = signing.load_private_key(reviewer)
         if self.project.policy.require_signed_approval and private_key is None:
             raise ReviewError(
-                f"Signed approvals are required, but {reviewer} has no signing key. "
+                f"A signature is necessary, but {reviewer} does not have a key. "
                 f"Run: pqshift keygen --name {reviewer!r}"
             )
         with _approval_lock(self.project.state_dir):
             with _lock:
                 record = self.get(draft_id)
                 if record["status"] != READY:
-                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                    raise ReviewError(f"You cannot approve this new code. Its status is: {record['status']}.")
                 if not fingerprint(record) == record["after_sha256"] == seen_sha256:
-                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
-                self._unchanged(record, "has changed since this draft was written")
+                    raise ReviewError("This is not the new code that you examined. Load the page again and examine the code.")
+                self._unchanged(record, "changed after AI wrote the new code")
 
                 phase1_key = (
                     record["path"],
@@ -260,7 +260,7 @@ class Reviews:
             with _lock:
                 record = self.get(draft_id)
                 if record["status"] != READY:
-                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                    raise ReviewError(f"You cannot approve this new code. Its status is: {record['status']}.")
                 current_key = (
                     record["path"],
                     record.get("kind", "upgrade"),
@@ -269,15 +269,15 @@ class Reviews:
                     record.get("tested"),
                 )
                 if not fingerprint(record) == record["after_sha256"] == seen_sha256 or current_key != phase1_key:
-                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+                    raise ReviewError("This is not the new code that you examined. Load the page again and examine the code.")
 
                 record["checks"] = [asdict(check) for check in results]
                 if results[-1].passed is False:
                     record["status"] = FAILED
                     self._write(record)
                     self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
-                    raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
-                self._unchanged(record, "changed while the checks ran")
+                    raise ReviewError(f"Your code did not change. This is not correct: {results[-1].name}.")
+                self._unchanged(record, "changed during the checks")
                 trail.start("apply")
 
                 if kind == "migration":
@@ -309,7 +309,7 @@ class Reviews:
                             self._write(original_record)
                         except OSError:
                             pass
-                    raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
+                    raise ReviewError(f"pqshift cannot write the changes. {error.strerror or error}.") from None
                 return record
 
     def _unchanged(self, record: dict, problem: str) -> None:
@@ -317,21 +317,21 @@ class Reviews:
             dest = _safe_target(self.project.state_dir, record["path"])
             current = dest.read_bytes().decode("utf-8") if dest.exists() else ""
             if current != record["before"]:
-                raise ReviewError(f"{record['path']} {problem}. Draft it again.")
+                raise ReviewError(f"{record['path']} {problem}. Start AI again.")
             return
         for item in (record, *record.get("edits", [])):
             if read_source(self.project, item["path"]) != item["before"]:
-                raise ReviewError(f"{item['path']} {problem}. Draft it again.")
+                raise ReviewError(f"{item['path']} {problem}. Start AI again.")
 
     def reject(self, draft_id: str, reviewer: str, reason: str) -> dict:
         reviewer, reason = _named(reviewer), reason.strip()
         if not reason:
-            raise ReviewError("Say why, so the next draft can fix it.")
+            raise ReviewError("Write what AI must change.")
         private_key = signing.load_private_key(reviewer)
         with _lock, _file_lock(self.log_path.with_suffix(".lock")):
             record = self.get(draft_id)
             if record["status"] not in (READY, FAILED):
-                raise ReviewError(f"This draft is already {record['status']}.")
+                raise ReviewError(f"The status of this new code is already: {record['status']}.")
             record |= {"status": REJECTED, "decided": _now(), "reviewer": reviewer, "reason": reason}
             self._write(record)
             self._log("rejected", record, by=reviewer, reason=reason, signing_key=private_key)
@@ -421,10 +421,10 @@ def _named(reviewer: str) -> str:
 def _safe_target(root: Path, rel: str) -> Path:
     raw = root / rel
     if raw.is_symlink():
-        raise ReviewError(f"{rel} is a symlink and cannot be written.")
+        raise ReviewError(f"{rel} is a symlink. pqshift cannot write to it.")
     resolved = raw.resolve()
     if not resolved.is_relative_to(root.resolve()):
-        raise ReviewError(f"{rel} is outside the project.")
+        raise ReviewError(f"{rel} is not in the project.")
     return resolved
 
 

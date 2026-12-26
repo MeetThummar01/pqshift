@@ -158,19 +158,19 @@ def create_app(
     def space() -> Workspace:
         with lock:
             if "now" not in spaces:
-                raise review.ReviewError("Open a project first.")
+                raise review.ReviewError("Open a project before you do this.")
             return spaces["now"]
 
     def start_opening(link: str) -> None:
         with lock:
             if opening["running"]:
-                raise review.ReviewError("A scan is already running.")
+                raise review.ReviewError("A scan is in progress.")
             if ai_setup["running"] or ai_login["running"] or ai_triage["running"]:
-                raise review.ReviewError("AI setup, sign-in, or triage is in progress. Finish that first, then open a project.")
+                raise review.ReviewError("AI reads files, or a sign-in is in progress. Open the project after that is complete.")
             if any(job["running"] for job in jobs.values()):
-                raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
+                raise review.ReviewError("AI writes new code now. Open a different project after AI stops.")
             if approvals["count"] > 0:
-                raise review.ReviewError("An approval is in progress. Wait for it, then open another project.")
+                raise review.ReviewError("An approval is in progress. Open a different project after it is complete.")
             opening.update(running=True, message="Starting", error="", target=link)
             trails[""] = Trail()
         threading.Thread(target=_open, args=(link,), daemon=True).start()
@@ -200,7 +200,7 @@ def create_app(
             app.logger.exception("Opening failed")
             trail.fail()
             with lock:
-                opening["error"] = "The scan failed. The terminal running pqshift has the details."
+                opening["error"] = "The scan stopped because of an error. Refer to the pqshift terminal for the data."
         finally:
             with lock:
                 opening["running"] = False
@@ -234,7 +234,7 @@ def create_app(
         if hasattr(error, "code"):
             return jsonify(error=error.description), error.code
         app.logger.exception("Unexpected error")
-        return jsonify(error="Something went wrong. The terminal running pqshift has the details."), 500
+        return jsonify(error="An error occurred. Refer to the pqshift terminal for the data."), 500
 
     @app.get("/")
     def page():
@@ -369,11 +369,11 @@ def create_app(
             abort(400, "force must be true or false.")
         with lock:
             if ai_setup["running"] or ai_login["running"]:
-                raise review.ReviewError("Antigravity setup or sign-in is already in progress.")
+                raise review.ReviewError("An installation or a sign-in is in progress.")
             if opening["running"]:
-                raise review.ReviewError("A scan is running. Wait for it to finish.")
+                raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
             active_setup["cancelled"] = False
-            ai_setup.update(running=True, phase="downloading", message="Checking Antigravity CLI...", error="")
+            ai_setup.update(running=True, phase="downloading", message="pqshift looks for Antigravity.", error="")
             snap = dict(ai_setup)
         threading.Thread(target=_run_setup, args=(force,), daemon=True).start()
         return jsonify(snap), 202
@@ -400,7 +400,7 @@ def create_app(
             use_ai(st)
             with lock:
                 if not active_setup["cancelled"]:
-                    ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
+                    ai_setup.update(running=False, phase="done", message="Antigravity is installed.", error="")
         except ERRORS as error:
             with lock:
                 if active_setup["cancelled"]:
@@ -415,8 +415,8 @@ def create_app(
                 else:
                     ai_setup.update(
                         running=False, phase="error",
-                        message="Antigravity setup failed. Check the terminal for details.",
-                        error="Antigravity setup failed. Check the terminal for details.",
+                        message="The installation of Antigravity stopped because of an error. Refer to the pqshift terminal for the data.",
+                        error="The installation of Antigravity stopped because of an error. Refer to the pqshift terminal for the data.",
                     )
 
     @app.post("/api/ai/login")
@@ -435,13 +435,13 @@ def create_app(
 
         with lock:
             if ai_login["running"] or ai_setup["running"]:
-                raise review.ReviewError("A sign-in or setup is already in progress.")
+                raise review.ReviewError("An installation or a sign-in is in progress.")
             if opening["running"]:
-                raise review.ReviewError("A scan is running. Wait for it to finish.")
+                raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
             if provider == "claude":
                 claude_login.find()  # says how to get Claude Code if it's missing
             elif not antigravity.find_agy() and not auto_install:
-                raise review.ReviewError("Antigravity CLI is not set up yet.")
+                raise review.ReviewError("Antigravity is not installed.")
             login_id = secrets.token_urlsafe(16)
             active_login["cancelled"] = False
             active_login["session"] = None
@@ -453,7 +453,7 @@ def create_app(
                 mode="code" if use_code else "browser",
                 login_id=login_id,
                 auth_url="",
-                message=f"Starting {ai_mod.NAMES[provider]} sign-in...",
+                message=f"The {ai_mod.NAMES[provider]} sign-in starts.",
                 code_submitted=False,
                 error="",
             )
@@ -489,22 +489,22 @@ def create_app(
             exe = claude_login.find() if provider == "claude" else antigravity.find_agy()
             if not exe:
                 if not auto_install:
-                    raise review.ReviewError("Antigravity CLI is not set up yet.")
+                    raise review.ReviewError("Antigravity is not installed.")
                 with lock:
-                    ai_login.update(phase="installing", message="Downloading Antigravity CLI...")
-                    ai_setup.update(running=True, phase="downloading", message="Downloading Antigravity CLI...", error="")
+                    ai_login.update(phase="installing", message="pqshift downloads Antigravity.")
+                    ai_setup.update(running=True, phase="downloading", message="pqshift downloads Antigravity.", error="")
                 exe = str(antigravity.install(
                     progress=report_install,
                     cancel_check=lambda: bool(active_login["cancelled"] or ai_login.get("login_id") != login_id),
                 ))
                 with lock:
-                    ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
+                    ai_setup.update(running=False, phase="done", message="Antigravity is installed.", error="")
             if active_login["cancelled"]:
                 return
 
             if provider == "antigravity" and not use_code and getattr(antigravity.login, "__module__", "") != "pqshift.antigravity":
                 with lock:
-                    ai_login.update(phase="browser_waiting", message="Waiting for Google sign-in in your browser...")
+                    ai_login.update(phase="browser_waiting", message="Sign in to Google in your browser.")
                 st = antigravity.login(no_browser=False)
             else:
                 kind = claude_login.ClaudeLoginSession if provider == "claude" else antigravity.LoginSession
@@ -527,7 +527,7 @@ def create_app(
                         phase="done",
                         auth_url="",
                         error="",
-                        message=f"Signed in as {st.account}." if st.account else f"Signed in to {ai_mod.NAMES[provider]}.",
+                        message=f"You are signed in as {st.account}." if st.account else f"You are signed in to {ai_mod.NAMES[provider]}.",
                     )
         except ERRORS as error:
             with lock:
@@ -542,7 +542,7 @@ def create_app(
                     ai_login.update(running=False, phase="error", auth_url="", error=str(error), message=str(error))
         except Exception:
             app.logger.exception("Sign-in failed")
-            msg = f"{ai_mod.NAMES[provider]} sign-in failed. Check the terminal for details."
+            msg = f"The {ai_mod.NAMES[provider]} sign-in did not complete. Refer to the pqshift terminal for the data."
             with lock:
                 if ai_setup["running"]:
                     ai_setup.update(
@@ -570,10 +570,10 @@ def create_app(
             abort(400, "login_id must be a string.")
         with lock:
             if not ai_login["running"] or (req_id and req_id != ai_login["login_id"]):
-                raise review.ReviewError("No matching sign-in session is active.")
+                raise review.ReviewError("This sign-in is not active. Start the sign-in again.")
             session = active_login.get("session")
         if session is None:
-            raise review.ReviewError("Sign-in is not waiting for an authorization code.")
+            raise review.ReviewError("The sign-in does not accept a code now.")
         session.submit_code(code)
         with lock:
             return jsonify(dict(ai_login))
@@ -586,13 +586,13 @@ def create_app(
             abort(400, "login_id must be a string.")
         with lock:
             if req_id and ai_login["login_id"] and req_id != ai_login["login_id"]:
-                raise review.ReviewError("No matching sign-in session is active.")
+                raise review.ReviewError("This sign-in is not active. Start the sign-in again.")
             active_login["cancelled"] = True
             active_setup["cancelled"] = True
             session = active_login.get("session")
             active_login["session"] = None
             ai_setup.update(running=False, phase="cancelled" if ai_setup["running"] else ai_setup["phase"], message="", error="")
-            ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="Sign-in cancelled.")
+            ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="You stopped the sign-in.")
             snap = dict(ai_login)
         if session is not None:
             session.cancel()
@@ -606,7 +606,7 @@ def create_app(
             abort(400, "provider must be antigravity or claude.")
         with lock:
             if opening["running"]:
-                raise review.ReviewError("A scan is running. Wait for it to finish.")
+                raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
         ai_mod.prefer(provider)
         if ai_mode["now"] != "auto":
             ai_mode["now"] = "auto"
@@ -638,11 +638,11 @@ def create_app(
         now.site(path)
         with lock:
             if opening["running"]:
-                raise review.ReviewError("A scan is running. Wait for it to finish.")
+                raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
             if jobs.get(path, {}).get("running"):
-                raise review.ReviewError(f"A draft for {path} is already being written.")
+                raise review.ReviewError(f"AI already writes new code for {path}.")
             if path in approving:
-                raise review.ReviewError(f"{path} is being approved. Wait for that to finish.")
+                raise review.ReviewError(f"The approval of {path} is in progress.")
             jobs[path] = {"running": True, "message": "Starting", "error": ""}
             job_snap = jobs[path] | {"steps": []}
         threading.Thread(target=_draft, args=(now, path, allow), daemon=True).start()
@@ -671,7 +671,7 @@ def create_app(
             trail.fail()
             with lock:
                 if path in jobs:
-                    jobs[path]["error"] = "Drafting failed. The terminal running pqshift has the details."
+                    jobs[path]["error"] = "AI stopped because of an error. Refer to the pqshift terminal for the data."
         finally:
             with lock:
                 if path in jobs:
@@ -682,7 +682,7 @@ def create_app(
         draft_id, reviewer, sha256 = _field("draft"), _field("reviewer"), _field("sha256")
         with lock:
             if opening["running"]:
-                raise review.ReviewError("A scan is running. Wait for it to finish.")
+                raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
             now = space()
             approvals["count"] += 1
         path, trail = "", Trail()
@@ -746,7 +746,12 @@ def _item(space: Workspace, item: ranking.Ranked, latest: dict | None) -> dict:
         "review_note": site.review_note, "action": site.action,
         "draftable": site.draftable, "upgraded": site.legacy_only, "tests": space.test_command(site.path) if site.draftable else "",
         "parts": [vars(part) for part in item.parts],
-        "findings": [{"file": f.file, "line": f.line, "message": f.message, "snippet": f.snippet} for f in site.findings[:40]],
+        "findings": [{"file": f.file, "line": f.line, "algorithm": f.algorithm, "snippet": f.snippet} for f in site.findings[:40]],
+        "facts": {
+            "sensitivity": asset.sensitivity, "exposure": asset.exposure, "described": asset.declared,
+            "until": date.today().year + space.project.policy.migration_years + asset.protect_years,
+            "quantum_year": space.project.policy.quantum_year, "signs_only": not site.harvestable,
+        },
         "draft": _draft_view(latest),
     }
 
@@ -757,7 +762,7 @@ def _clean_item(space: Workspace, record: dict) -> dict:
     return {
         "path": record["path"], "score": 0, "band": "Upgraded", "data": asset.data, "owner": asset.owner,
         "algorithms": [], "becomes": [], "step": "", "action": "", "draftable": False, "upgraded": True, "tests": "",
-        "parts": [], "findings": [], "draft": _draft_view(record),
+        "parts": [], "findings": [], "facts": None, "draft": _draft_view(record),
     }
 
 
@@ -766,10 +771,10 @@ def _aside(space: Workspace) -> list[dict]:
     report = space.report
     waiting = [{"text": reason, "files": paths[:50], "count": len(paths)} for reason, paths in plan.groups(report.waiting)]
     return [
-        {"title": f"Waiting for others ({len(report.waiting)})", "rows": waiting},
+        {"title": f"Other companies must change these ({len(report.waiting)})", "rows": waiting},
         {"title": f"Already post-quantum ({len(report.done)})",
          "rows": [{"text": f.message, "files": [f"{f.file}, line {f.line}"], "count": 1} for f in report.done[:50]]},
-        {"title": f"No change needed, according to AI ({len(report.leave)})",
+        {"title": f"AI recommends no change ({len(report.leave)})",
          "rows": [{"text": s.step, "files": [s.path], "count": 1} for s in report.leave]},
         {"title": f"Other security problems ({len(report.other)})",
          "rows": [{"text": f.message, "files": [f"{f.file}, line {f.line}"], "count": 1} for f in report.other[:50]]},

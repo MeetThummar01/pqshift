@@ -22,7 +22,7 @@ uv run pqshift login
 
 To use Claude, install [Claude Code](https://claude.com/claude-code) and run `uv run pqshift login --claude`, or set `ANTHROPIC_API_KEY`.
 
-Click the AI's name at the bottom of the file list to sign in to either one and to choose which goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
+Open **Settings** on the page to sign in to either one and to choose which goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
 
 On the command line, `--ai antigravity` or `--ai claude` uses only that one, `--ai api` or `--ai claude-code` picks how to reach Claude, and `--ai off` only scans. Override the model with `--model` or `PQSHIFT_MODEL`. Every draft and decision records which AI and model wrote the code.
 
@@ -47,7 +47,7 @@ docker compose --profile sandbox run --rm --service-ports sandbox
 docker compose --profile test run --rm test
 ```
 
-Open `http://127.0.0.1:8420`, click **Sign in to AI**, choose **Sign in with Google** or **Sign in with Claude**, open the link in your own browser, sign in, and paste the code back into the page. The `pqshift-data` volume keeps both logins, your choice of AI, cloned GitHub repositories, and logs when the container is rebuilt. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`, or `pqshift login --claude`.
+Open `http://127.0.0.1:8420`, open **Settings**, choose **Sign in to Antigravity** or **Sign in to Claude**, open the link in your own browser, sign in, and paste the code back into the page. The `pqshift-data` volume keeps both logins, your choice of AI, cloned GitHub repositories, and logs when the container is rebuilt. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`, or `pqshift login --claude`.
 
 When approving edits on a bind-mounted Linux repository under `/workspace` where your host user ID differs from `1000`, pass matching build arguments so both `/data` and `/workspace` stay writable:
 
@@ -64,9 +64,16 @@ uv run pqshift sample_bank
 uv run pqshift https://github.com/owner/project
 ```
 
-The list on the left shows what needs you, what AI is working on, and what is left to fix, most urgent first. While AI drafts, the page shows each step as it happens: the files it reads, its thinking, the code it writes, and each check. A finished step closes itself, and you can open any of them again. The steps and the thinking stay with the draft, so a reviewer can see how it was made.
+The page shows one thing at a time, in four places:
 
-The box at the bottom holds the next thing to do. In a review, approve the draft, or write what should be different and send it back to AI. **Set aside** takes a file out of the list without changing anything: it still counts as not upgraded, your browser remembers it, and you can bring it back.
+- **For you**: your decisions, one question per screen. A number shows how many files wait for you. Answer each point, then approve the change or send it back to AI with an instruction.
+- **For AI**: the next most important file, and one button that starts AI. While AI works, **Show the steps** opens each step as it happens: the files it reads, its thinking, the code it writes, and each check. The steps stay with the draft, so a reviewer can see how it was made.
+- **Status**: how many files are safe, all the files, the tasks before the release, the dates and the record of decisions.
+- **Settings**: the AI, the project, and the project tests.
+
+**Do this later** moves a file to a separate list and changes nothing: the file still counts as not upgraded, your browser remembers it, and you can put it back.
+
+The text on the page follows the rules of ASD-STE100 Simplified Technical English. `tests/test_page_text.py` checks sentence length, contractions, verb forms and some frequent words. It does not check the full STE dictionary. The AI gets the same rules for its notes, but its raw thinking and the output of other programs appear unchanged.
 
 The same workflow runs in a terminal:
 
@@ -138,7 +145,7 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 3. Safety checks blocking unexpected imports, network or process calls, and unsafe build-file edits.
 4. Replacement checks ensuring new data uses ML-KEM or ML-DSA and any remaining RSA or ECC code sits in legacy-only decryption or verification helpers.
 5. A clean rescan of the file outside legacy helpers.
-6. The project's own tests on a temporary copy, off by default unless you pass `--run-tests` or tick the box in the web UI.
+6. The project's own tests on a temporary copy, off by default unless you pass `--run-tests` or turn them on in **Settings** on the page.
 
 **The approval.** Approval verifies that neither the draft nor the source file changed after review, re-runs the checks, writes atomically, and appends to a hash-chained `log.jsonl`. If you create an ML-DSA-65 reviewer key with `pqshift keygen --name "Your name"` (saved under `$PQSHIFT_HOME/reviewers/` with `0600` permissions on POSIX), approvals and rejections also carry the public key and an ML-DSA-65 signature over the entry's canonical JSON. Set `require_signed_approval = true` under `[policy]` in `pqshift.toml` to reject unsigned approvals.
 

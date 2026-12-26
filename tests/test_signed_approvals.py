@@ -143,7 +143,7 @@ def test_require_signed_approval_blocks_missing_key_without_writing_anything(pro
     before_source = (enforced.root / "app/vault.py").read_text(encoding="utf-8")
     before_log = reviews.log_path.read_text(encoding="utf-8")
 
-    with pytest.raises((review.ReviewError, signing.SigningError), match="signing key"):
+    with pytest.raises((review.ReviewError, signing.SigningError), match="does not have a key"):
         reviews.approve(rec["id"], "UnsignedBob", rec["after_sha256"])
 
     assert (enforced.root / "app/vault.py").read_text(encoding="utf-8") == before_source
@@ -221,7 +221,7 @@ def test_cli_log_and_web_api_and_ui_show_signature_markers(project, tmp_path, mo
     bad_out = capsys.readouterr().out
     assert "signed:INVALID" in bad_out
 
-    js = (ROOT / "pqshift" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    js = (ROOT / "pqshift" / "web" / "static" / "status.js").read_text(encoding="utf-8")
     assert "signature_status" in js
     assert "innerHTML" not in js
 

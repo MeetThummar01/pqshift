@@ -15,8 +15,8 @@ from pqshift.config import Project
 from pqshift.ranking import Ranked
 
 PROPOSAL_NOTICE = (
-    "Proposal (not final rules): RBI expert panel consultation milestones "
-    "(December 2026)."
+    "These dates are a proposal of the RBI expert panel (December 2026). "
+    "They are not final rules."
 )
 
 

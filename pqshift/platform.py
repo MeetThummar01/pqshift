@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 OLD, OK, CHECK = "old", "ok", "check"
-RISK = "Traffic recorded today can be read once a quantum computer exists."
+RISK = "A quantum computer can read data that a person records today."
 
 
 @dataclass
@@ -55,7 +55,7 @@ def _system(tag: str) -> str | None:
     return None
 
 
-SYSTEM_STEP = "Move to an image with OpenSSL 3.5 or newer, such as Debian trixie, Alpine 3.22 or Ubuntu 26.04."
+SYSTEM_STEP = "Use an image with OpenSSL 3.5 or newer. Examples are Debian trixie, Alpine 3.22 and Ubuntu 26.04."
 END_OF_LIFE = {"python": (3, 9), "php": (8, 1), "ruby": (3, 2)}  # older images stopped being rebuilt on a newer system
 
 
@@ -78,9 +78,9 @@ def _image(name: str, tag: str) -> tuple[str, str, str, str] | None:
     if base == "node":
         lead = re.match(r"v?(\d+(?:\.\d+)*)(?:-|$)", tag)
         if not lead:
-            return "runtime-node", CHECK, f"Node.js ({tag or 'untagged'}) may not ship OpenSSL 3.5.", NODE_STEP
+            return "runtime-node", CHECK, f"Node.js ({tag or 'untagged'}) possibly does not contain OpenSSL 3.5.", NODE_STEP
         node_ver = _version(lead[1])
-        return "runtime-node", _node(node_ver), f"Node.js {node_ver[0]}", "Use Node.js 24.5 or newer. Its built-in OpenSSL 3.5 turns on hybrid key exchange."
+        return "runtime-node", _node(node_ver), f"Node.js {node_ver[0]}", "Use Node.js 24.5 or newer. It contains OpenSSL 3.5, which starts hybrid key exchange."
     if base in ("openjdk", "eclipse-temurin", "amazoncorretto", "maven", "gradle", "java", "sapmachine", "liberica-openjdk-alpine") or "openjdk" in base:
         found = re.search(r"(?:jdk-?|jre-?|java-?|temurin-?|corretto-?|openjdk-?)(\d+)", tag if base in ("maven", "gradle") else f"{base}-{tag}")
         found = found or (re.match(r"(\d+)", tag) if base not in ("maven", "gradle") else None)
@@ -99,7 +99,7 @@ def _image(name: str, tag: str) -> tuple[str, str, str, str] | None:
         else:
             verdict = CHECK
         label = f"{base} {tag}".strip()
-        what = label if verdict != CHECK else f"{label} may ship an older OpenSSL depending on its base OS. Check `openssl version` inside the image."
+        what = label if verdict != CHECK else f"{label} possibly contains an older OpenSSL. Run `openssl version` in the image."
         return f"runtime-{base}", verdict, what, f"{base.capitalize() if base != 'php' else 'PHP'} uses the image's OpenSSL. " + SYSTEM_STEP
     if base in ("ubuntu", "debian", "alpine"):
         lead = re.match(r"v?(\d+(?:\.\d+)*)(?:-|$)", tag)
@@ -113,7 +113,7 @@ def _image(name: str, tag: str) -> tuple[str, str, str, str] | None:
         else:
             verdict = CHECK
         label = f"{base} {tag}".strip()
-        what = label if verdict != CHECK else f"{label} has an unpinned tag, so check whether it ships OpenSSL 3.5 or newer."
+        what = label if verdict != CHECK else f"{label} does not have a fixed version. Make sure that it contains OpenSSL 3.5 or newer."
         return "runtime-system", verdict, what, SYSTEM_STEP
     if base in ("nginx", "httpd", "haproxy"):
         lead = re.match(r"v?(\d+(?:\.\d+)*)(?:-|$)", tag)
@@ -125,14 +125,14 @@ def _image(name: str, tag: str) -> tuple[str, str, str, str] | None:
         else:
             verdict = CHECK
         label = f"{base} {tag}".strip()
-        what = label if verdict != CHECK else f"{label} may ship an older OpenSSL depending on its base OS. Check `openssl version` inside the image."
+        what = label if verdict != CHECK else f"{label} possibly contains an older OpenSSL. Run `openssl version` in the image."
         return "runtime-proxy", verdict, what, SYSTEM_STEP
     return None
 
 
 JAVA_STEP = (
-    "Run on Java 27 or newer, which turns on hybrid key exchange by itself. If you must stay on an older release, "
-    "end TLS at a proxy with OpenSSL 3.5 or use Bouncy Castle's TLS provider."
+    "Use Java 27 or newer, which starts hybrid key exchange automatically. "
+    "For an older release, use a proxy with OpenSSL 3.5 or the TLS provider of Bouncy Castle."
 )
 
 
@@ -161,7 +161,7 @@ def read_file(path: str, text: str) -> list[Runtime]:
         if verdict == OLD:
             message = f"{what} makes connections without post-quantum protection. {RISK}"
         elif verdict == OK:
-            message = f"{what} turns on hybrid post-quantum connections."
+            message = f"{what} starts hybrid post-quantum connections."
         else:
             message = what
         return [Runtime(rule, verdict, message, step, [(path, line, lines[line - 1].strip() if lines else "")])]
@@ -169,8 +169,8 @@ def read_file(path: str, text: str) -> list[Runtime]:
     if name == "go.mod":
         for line, match in at(r"^go\s+(\d+)\.(\d+)"):
             new = (int(match[1]), int(match[2])) >= (1, 24)
-            what = f"Go {match[1]}.{match[2]}" if new else f"The line `{match[0]}` turns hybrid key exchange off, even in builds made with newer Go. It"
-            return result("runtime-go", OK if new else OLD, what, "Change the go line in go.mod to 1.24 or newer and rebuild.", line)
+            what = f"Go {match[1]}.{match[2]}" if new else f"The line `{match[0]}` stops hybrid key exchange, also with a newer Go. It"
+            return result("runtime-go", OK if new else OLD, what, "Change the go line in go.mod to 1.24 or newer. Then build the program again.", line)
     if name.lower().startswith(("dockerfile", "containerfile")) or name.lower().endswith(".dockerfile"):
         return _dockerfile(at, result)
     if re.fullmatch(r"(?:docker-)?compose\.ya?ml", name, re.I):
@@ -186,12 +186,12 @@ def read_file(path: str, text: str) -> list[Runtime]:
         if matches:
             line, match = min(matches, key=lambda item: int(item[1][1]))
             return result("runtime-java", OK if int(match[1]) >= 27 else OLD, f"Java {match[1]}", JAVA_STEP, line)
-        return result("runtime-java", CHECK, "Uses Java, but this file doesn't say which version.", JAVA_STEP, 1)
+        return result("runtime-java", CHECK, "The project uses Java, but this file does not give the version.", JAVA_STEP, 1)
     if re.fullmatch(r"build\.gradle(\.kts)?", name):
         clean_text = _strip_comments(text, xml=False)
         if "com.android" in clean_text or "applicationId" in clean_text:
-            return result("runtime-android", CHECK, "An Android app uses the phone's or its HTTP library's TLS.",
-                          "Update the HTTP library, then test a build against a server with X25519MLKEM768. The server decides most of this.", 1)
+            return result("runtime-android", CHECK, "An Android app uses the TLS of the phone or of its HTTP library.",
+                          "Install the newest HTTP library. Then do a test of the app with a server that has X25519MLKEM768.", 1)
         matches = at(
             r"(?:VERSION_(?:1_)?|JavaLanguageVersion\.of\(|jvmToolchain\(|(?:source|target)Compatibility\s*=?\s*['\"]?(?:1\.)?)(\d+)",
             clean_text.splitlines(),
@@ -200,12 +200,12 @@ def read_file(path: str, text: str) -> list[Runtime]:
             line, match = min(matches, key=lambda item: int(item[1][1]))
             return result("runtime-java", OK if int(match[1]) >= 27 else OLD, f"Java {match[1]}", JAVA_STEP, line)
         if re.search(r"\bjava\b|kotlin|spring", clean_text):
-            return result("runtime-java", CHECK, "Uses Java, but this file doesn't say which version.", JAVA_STEP, 1)
+            return result("runtime-java", CHECK, "The project uses Java, but this file does not give the version.", JAVA_STEP, 1)
     if name.endswith((".csproj", ".vbproj", ".fsproj")) or name == "Directory.Build.props":
         for line, match in at(r"<TargetFrameworks?>\s*([^<]+)"):
             newest = max((_version(part) for part in re.findall(r"net(?:coreapp|standard)?(\d+(?:\.\d+)?)", match[1])), default=(0,))
             modern = 10 <= newest[0] < 40
-            what = f"Built for {match[1].strip()}. " + ("The operating system decides how .NET protects connections." if modern else "It is older than .NET 10, which has the new algorithms.")
+            what = f"The project uses {match[1].strip()}. " + ("The operating system controls the protection of connections." if modern else "Only .NET 10 or newer has the new algorithms.")
             return result("runtime-dotnet", CHECK if modern else OLD, what if modern else f"{match[1].strip()}", DOTNET_STEP, line)
     if name == "Cargo.lock":
         rustls_entries = list(re.finditer(r'name = "rustls"\s+version = "([^"]+)"', text))
@@ -214,27 +214,27 @@ def read_file(path: str, text: str) -> list[Runtime]:
             chosen = old_entries[0] if old_entries else rustls_entries[0]
             line = text.count("\n", 0, chosen.start(1)) + 1
             return result("runtime-rust", OLD if old_entries else OK, f"rustls {chosen[1]}",
-                          "Update rustls to 0.23.27 or newer with its default aws-lc-rs provider.", line)
+                          "Use rustls 0.23.27 or newer with the aws-lc-rs provider.", line)
         if re.search(r'name = "(?:native-tls|openssl)"', text):
-            return result("runtime-rust", CHECK, "Uses the computer's OpenSSL for connections.", SYSTEM_STEP, 1)
+            return result("runtime-rust", CHECK, "The project uses the OpenSSL of the computer.", SYSTEM_STEP, 1)
     if name == "Cargo.toml" and re.search(r"reqwest|hyper|rustls|axum|actix|native-tls", text):
-        return result("runtime-rust", CHECK, "Uses a Rust TLS library, but no version is locked here.", "Use rustls 0.23.27 or newer with the aws-lc-rs provider.", 1)
+        return result("runtime-rust", CHECK, "The project uses a Rust TLS library, but this file does not give a fixed version.", "Use rustls 0.23.27 or newer with the aws-lc-rs provider.", 1)
     if name in ("pyproject.toml", "setup.py", "requirements.txt", ".python-version", "Pipfile"):
-        return result("runtime-python", CHECK, "Python uses the OpenSSL that comes with it, so the version decides.", PYTHON_STEP, 1)
+        return result("runtime-python", CHECK, "Python uses its own OpenSSL. The protection is different for each version.", PYTHON_STEP, 1)
     if name == "composer.json":
-        return result("runtime-php", CHECK, "PHP uses the server's OpenSSL, so its version decides.", "Run `php -r 'echo OPENSSL_VERSION_TEXT;'` on the server. It must say 3.5 or newer.", 1)
+        return result("runtime-php", CHECK, "PHP uses the OpenSSL of the server. The protection is different for each version.", "Run `php -r 'echo OPENSSL_VERSION_TEXT;'` on the server. The result must show 3.5 or newer.", 1)
     if name in ("Gemfile", ".ruby-version"):
-        return result("runtime-ruby", CHECK, "Ruby uses the server's OpenSSL, so its version decides.", "Run `ruby -ropenssl -e 'puts OpenSSL::OPENSSL_LIBRARY_VERSION'` on the server. It must say 3.5 or newer.", 1)
+        return result("runtime-ruby", CHECK, "Ruby uses the OpenSSL of the server. The protection is different for each version.", "Run `ruby -ropenssl -e 'puts OpenSSL::OPENSSL_LIBRARY_VERSION'` on the server. The result must show 3.5 or newer.", 1)
     if name in ("Package.swift", "Podfile") or name.endswith(".pbxproj"):
-        return result("runtime-apple", CHECK, "An Apple app uses the phone's or computer's TLS.", "iOS 26 and macOS 26 turn on hybrid key exchange when the server supports it, so check the server.", 1)
+        return result("runtime-apple", CHECK, "An Apple app uses the TLS of the device.", "iOS 26 and macOS 26 have hybrid key exchange. Make sure that the server also has it.", 1)
     if name == "CMakeLists.txt" and re.search(r"OpenSSL|CURL|Qt\d|boost|gnutls|mbedtls", text, re.I):
-        return result("runtime-c", CHECK, "Links to a TLS library, so its version decides.", "Build and ship with OpenSSL 3.5 or newer.", 1)
+        return result("runtime-c", CHECK, "The program uses a TLS library. The protection is different for each version.", "Build and release the program with OpenSSL 3.5 or newer.", 1)
     return []
 
 
-NODE_STEP = "Use Node.js 24 or newer. Its built-in OpenSSL 3.5 turns on hybrid key exchange."
-PYTHON_STEP = "Run `python -c \"import ssl; print(ssl.OPENSSL_VERSION)\"` where it's deployed. It must say 3.5 or newer."
-DOTNET_STEP = "Move to .NET 10 or newer on an updated Windows 11 or a Linux with OpenSSL 3.5, because the system makes the connection."
+NODE_STEP = "Use Node.js 24 or newer. It contains OpenSSL 3.5, which starts hybrid key exchange."
+PYTHON_STEP = "Run `python -c \"import ssl; print(ssl.OPENSSL_VERSION)\"` on the server. The result must show 3.5 or newer."
+DOTNET_STEP = "Use .NET 10 or newer. The system must be Windows 11 or Linux with OpenSSL 3.5."
 
 
 def _package_json(text: str, result, at) -> list[Runtime]:
@@ -257,10 +257,10 @@ def _package_json(text: str, result, at) -> list[Runtime]:
             return result("runtime-node", OK, f"Node.js {wanted}", NODE_STEP, line)
         if len(clauses) == 1 and verdicts[0] == OLD and not re.match(r"\s*(?:>|\^)", wanted):
             return result("runtime-node", OLD, f"Node.js {wanted}", NODE_STEP, line)
-        return result("runtime-node", CHECK, f"Allows Node.js {wanted}, and versions before 22.20 connect without post-quantum protection.", NODE_STEP, line)
+        return result("runtime-node", CHECK, f"The project can use Node.js {wanted}. Versions before 22.20 do not have post-quantum protection.", NODE_STEP, line)
     if not packages:
         return []
-    return result("runtime-node", CHECK, "Uses Node.js, but nothing here says which version.", 'Add "engines": {"node": ">=24.5"} and run on that version.', 1)
+    return result("runtime-node", CHECK, "The project uses Node.js, but this file does not give the version.", 'Add "engines": {"node": ">=24.5"} to the file. Then use that version.', 1)
 
 
 def _compose(at, result) -> list[Runtime]:

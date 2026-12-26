@@ -1,4 +1,5 @@
 // What the page knows, how it asks the server, and what the person can do.
+import { text } from "./text.js";
 
 export const page = document.body.dataset;
 const BLANK = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, approving: {}, aside: [], opening: {}, milestones: null };
@@ -15,19 +16,20 @@ export const kept = {
 
 export const store = { state: null, render() {} };
 
+const TABS = ["you", "ai", "status", "settings"];
+const tabInAddress = () => TABS.find((tab) => location.hash === `#${tab}`) || null;
+
 export const ui = {
-  selected: decodeURIComponent(location.hash.slice(1)) || null,
-  view: "file", // or "log", "other"
+  tab: tabInAddress(), // which of the four places is open
+  you: null, ai: null, // the file on show in "For you" and "For AI"
+  at: kept.get("at", {}), // how far someone is with a decision, per draft
+  wish: null, // the instruction someone writes for AI: { point, text }
+  sheet: null, // the code or the details, over everything else
   open: new Map(), // which sections the person opened or closed
-  drawer: false, // the list, on a small screen
-  side: kept.get("side", true),
-  diff: kept.get("diff", false),
-  sheet: false, // the changes, on a small screen
-  name: kept.get("name", ""),
-  ticks: kept.get("ticks", {}), // what someone already looked at, per draft
-  aside: kept.get("aside", {}), // files put away, per project
-  asking: {}, // what to change, per draft, while it is typed
-  tests: {}, notice: "", undo: null, sending: "", copied: "", seenNote: "",
+  steps: false,
+  name: kept.get("name", ""), rename: false,
+  later: kept.get("aside", {}), // files put off, per project
+  tests: null, notice: "", undo: null, sending: "", copied: "",
 };
 
 let timer = null;
@@ -44,9 +46,9 @@ export async function call(path, body) {
     response = await fetch(path, options);
     data = await response.json();
   } catch {
-    throw new Error("Can't reach pqshift. Check that it is still running.");
+    throw new Error(text.offline);
   }
-  if (!response.ok) throw new Error(data.error || `Request failed (${response.status}).`);
+  if (!response.ok) throw new Error(data.error || text.failedRequest(response.status));
   return data;
 }
 
@@ -57,7 +59,7 @@ const isBusy = (now) => now.opening.running || signingIn(now) || now.ai_triage?.
 export async function refresh() {
   try {
     store.state = { ...BLANK, ...(await call("/api/state")) };
-    ui.notice = ui.notice.startsWith("Can't reach") ? "" : ui.notice;
+    ui.notice = ui.notice === text.offline ? "" : ui.notice;
     remember();
   } catch (error) {
     ui.notice = error.message;
@@ -127,19 +129,26 @@ export const ai = {
       await navigator.clipboard.writeText(text);
       Object.assign(ui, { copied: text, notice: "" });
     } catch {
-      ui.notice = "Your browser didn't allow copying. Right-click the sign-in button and copy its link instead.";
+      ui.notice = text.settings.noCopy;
     }
     store.render();
   },
 };
 
-// Projects
+// Places
 
-export const closePopovers = () => document.querySelectorAll("[popover]:popover-open").forEach((box) => box.hidePopover());
+/** Go to one of the four places. The address follows, so the back button works. */
+export function go(tab, change = {}) {
+  Object.assign(ui, { tab, sheet: null, wish: null, steps: false, notice: "", undo: null }, change);
+  if (location.hash !== (tab ? `#${tab}` : "")) history.pushState(null, "", tab ? `#${tab}` : location.pathname);
+  store.render();
+  document.querySelector("main h1")?.focus({ preventScroll: true });
+  scrollTo(0, 0);
+}
+addEventListener("popstate", () => { Object.assign(ui, { tab: tabInAddress(), sheet: null, wish: null }); store.render(); });
 
 export function openProject(target) {
-  closePopovers();
-  Object.assign(ui, { selected: null, view: "file", drawer: false, sheet: false });
+  Object.assign(ui, { tab: null, you: null, ai: null, sheet: null, wish: null, steps: false, tests: null });
   history.replaceState(null, "", location.pathname);
   attempt("open", () => call("/api/open", { target }));
 }
@@ -149,7 +158,7 @@ export const forget = (target) => { kept.set("recents", recents().filter((each) 
 function remember() {
   const { project, opening } = store.state;
   if (!project || opening.running || opening.error || !opening.target) return;
-  kept.set("recents", [{ target: opening.target, name: project, time: Date.now() }, ...recents().filter((each) => each.target !== opening.target)].slice(0, 4));
+  kept.set("recents", [{ target: opening.target, name: project, time: Date.now() }, ...recents().filter((each) => each.target !== opening.target)].slice(0, 3));
 }
 
 // Files
@@ -158,61 +167,46 @@ export const liveDraft = (item) => {
   const draft = item.draft;
   return draft && draft.status !== "rejected" && !(draft.status === "approved" && !item.upgraded) ? draft : null;
 };
+const putOff = () => ui.later[store.state.project] || [];
 
-const putAway = () => ui.aside[store.state.project] || [];
-export const isAside = (item) => putAway().includes(item.path);
-
-/** Where a file is: working, you (someone has to act), done, aside, or how soon to fix it. */
-function place(item) {
+/** Who has to do something with a file: "you", AI ("working", "now", "next", "rest"), or nobody ("done", "later"). */
+export function place(item) {
   const { state } = store;
-  if (state.jobs[item.path]?.running || state.approving[item.path]) return "working";
+  if (state.approving[item.path]) return "you";
+  if (state.jobs[item.path]?.running) return "working";
   if (item.upgraded) return "done";
-  if (isAside(item)) return "aside";
+  if (putOff().includes(item.path)) return "later";
   if (state.jobs[item.path]?.error || liveDraft(item)) return "you";
-  return { "Fix now": "now", "Fix next": "next" }[item.band] || "later";
+  return { "Fix now": "now", "Fix next": "next" }[item.band] || "rest";
 }
 
 export function groups() {
-  const found = { you: [], working: [], now: [], next: [], later: [], done: [], aside: [] };
+  const found = { you: [], working: [], now: [], next: [], rest: [], done: [], later: [] };
   for (const item of store.state.items) found[place(item)].push(item);
   return found;
 }
+export const byPath = (path) => store.state.items.find((item) => item.path === path);
 
-/** What to look at first: whatever waits for the person, then the most urgent. */
-export function upNext(except) {
-  const { you, now, next, later } = groups();
-  return [...you, ...now, ...next, ...later].find((item) => item.path !== except);
-}
-
-export function pick(path) {
-  Object.assign(ui, { selected: path, view: "file", drawer: false, sheet: false, notice: "", undo: null });
-  history.replaceState(null, "", path ? `#${encodeURIComponent(path)}` : location.pathname);
-  store.render();
-}
-
-export function setAside(item, away) {
+export function later(item, off) {
   const { project } = store.state;
-  const next = upNext(item.path);
-  ui.aside = { ...ui.aside, [project]: putAway().filter((path) => path !== item.path).concat(away ? item.path : []) };
-  kept.set("aside", ui.aside);
-  if (!away) return pick(item.path);
-  pick(next?.path || item.path);
-  Object.assign(ui, { notice: `${fileName(item)} is set aside. It still counts as not upgraded.`, undo: () => setAside(item, false) });
-  const { undo } = ui;
+  const { tab } = ui;
+  ui.later = { ...ui.later, [project]: putOff().filter((path) => path !== item.path).concat(off ? item.path : []) };
+  kept.set("aside", ui.later);
+  if (!off) return go(place(item) === "you" ? "you" : "ai", place(item) === "you" ? { you: item.path } : { ai: item.path });
+  const undo = () => later(item, false);
+  go(tab, { you: null, ai: null, notice: text.later(fileName(item)), undo });
   setTimeout(() => { if (ui.undo === undo) { Object.assign(ui, { notice: "", undo: null }); store.render(); } }, 8000);
-  store.render();
 }
 
-/** The file name, with its folder only when another file has the same name. */
+/** The file name, with a folder only when another file has the same name. */
 const base = (path) => path.split("/").at(-1);
-export const fileName = (item) => base(item.path);
-export function folderHint(item) {
+export function fileName(item) {
   const twins = store.state.items.filter((each) => each !== item && base(each.path) === base(item.path));
-  if (!twins.length) return "";
+  if (!twins.length) return base(item.path);
   const parts = item.path.split("/").slice(0, -1);
-  return parts.find((part, at) => twins.every((twin) => twin.path.split("/")[at] !== part)) || parts.at(-1) || "";
+  const folder = parts.find((part, at) => twins.every((twin) => twin.path.split("/")[at] !== part)) || parts.at(-1);
+  return folder ? `${folder}/${base(item.path)}` : base(item.path);
 }
-export const about = (item) => (item.data === "Not described yet" ? "" : item.data);
 
 // Sections that open and close
 

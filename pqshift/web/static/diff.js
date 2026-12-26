@@ -1,14 +1,15 @@
 // The changes, file by file, with line numbers.
-import { h, icons } from "./dom.js";
+import { h } from "./dom.js";
 import { fold } from "./fold.js";
+import { text } from "./text.js";
 
 const seen = new Map(); // a long diff is read once, not on every update
 
 /** Read a unified diff. The line counts of each part decide what a line is, so "--- x" in the code stays code. */
-export function readDiff(text) {
+export function readDiff(raw) {
   const files = [];
   let file = null, before = 0, after = 0, old = 0, now = 0;
-  const lines = text.split("\n");
+  const lines = raw.split("\n");
   for (let at = 0; at < lines.length; at += 1) {
     const line = lines[at];
     if (before <= 0 && after <= 0) {
@@ -16,7 +17,7 @@ export function readDiff(text) {
       if (part && file) {
         [old, now] = [Number(part[1]), Number(part[3])];
         [before, after] = [Number(part[2] ?? 1), Number(part[4] ?? 1)];
-        if (file.lines.length) file.lines.push({ kind: "gap", text: `Line ${now}` });
+        if (file.lines.length) file.lines.push({ kind: "gap", text: text.details.line(now) });
       } else if (line.startsWith("--- ") && lines[at + 1]?.startsWith("+++ ")) {
         file = { name: lines[at + 1].slice(4).replace(/^draft\//, ""), added: 0, removed: 0, lines: [] };
         files.push(file);
@@ -44,19 +45,10 @@ function read(draft) {
   return seen.get(draft.id);
 }
 
-const size = (added, removed) => h("span", { class: "size", "aria-label": `${added} lines added, ${removed} removed` },
-  h("span", { class: "ok-text" }, `+${added}`), h("span", { class: "bad-text" }, `-${removed}`));
-
 export function diffSize(draft) {
   const files = read(draft);
-  return size(files.reduce((sum, file) => sum + file.added, 0), files.reduce((sum, file) => sum + file.removed, 0));
+  const [added, removed] = ["added", "removed"].map((key) => files.reduce((sum, file) => sum + file[key], 0));
+  return h("p", { class: "size" }, h("span", { class: "ok-text" }, text.code.added(added)), h("span", { class: "bad-text" }, text.code.removed(removed)));
 }
 
-export function diffPanel(draft, close) {
-  const files = read(draft);
-  return h("aside", { key: `diff ${draft.id}`, class: "changes", "aria-label": "Changes" },
-    h("header", { class: "bar" }, h("h2", {}, "Changes"), diffSize(draft), h("span", { class: "space" }),
-      h("button", { type: "button", class: "icon", "aria-label": "Close the changes", onclick: close }, icons.close())),
-    h("div", { class: "changes-body" }, files.map((file) => fold(`${draft.id} diff ${file.name}`, {
-      title: file.name.split("/").at(-1), side: files.length > 1 && size(file.added, file.removed), open: true, cls: "file" }, () => file.view))));
-}
+export const diffFiles = (draft) => read(draft).map((file) => fold(`${draft.id} diff ${file.name}`, { title: file.name.split("/").at(-1), open: true, cls: "file" }, () => file.view));

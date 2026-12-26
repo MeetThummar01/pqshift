@@ -107,11 +107,11 @@ class Workspace:
                 if site.path != path:
                     continue
                 if site.legacy_only:
-                    raise review.ReviewError(f"{path} is already upgraded. It only uses the old algorithm to read old records.")
+                    raise review.ReviewError(f"{path} is already safe. It uses the old algorithm only to read old records.")
                 if not site.draftable:
-                    raise review.ReviewError(f"pqshift can't draft {path}. {site.reason or site.step}")
+                    raise review.ReviewError(f"AI cannot change {path}. {site.reason or site.step}")
                 return site
-        raise review.ReviewError(f"The scan found nothing to fix in {path}.")
+        raise review.ReviewError(f"The scan found no old encryption in {path}.")
 
     def draft(self, path: str, run_tests: bool | None = None, progress: Progress = quiet) -> dict:
         """Have AI write a replacement, check it and save it for review."""
@@ -119,8 +119,8 @@ class Workspace:
             ask, status, ai_name, model = self.ask, self.ai_status, self.ai_name, self.model
         if not ask:
             if status.installed and not status.logged_in:
-                raise ai_mod.AuthRequiredError(status.message or "Sign in to Antigravity or Claude to draft changes.")
-            raise ai_mod.AIError(status.message or "Drafting needs Antigravity or Claude.")
+                raise ai_mod.AuthRequiredError(status.message or "Sign in to Antigravity or Claude. Then AI can change the code.")
+            raise ai_mod.AIError(status.message or "Sign in to Antigravity or Claude.")
         site = self.site(path)
         project = self.project if run_tests is None else self.project.with_tests(run_tests)
         before = review.read_source(project, site.path)
@@ -137,17 +137,17 @@ class Workspace:
             found = next((s for s in (*self.report.sites, *self.report.waiting, *self.report.leave) if s.path == path), None)
         if not ask:
             if status.installed and not status.logged_in:
-                raise ai_mod.AuthRequiredError(status.message or "Sign in to Antigravity or Claude to draft migrations.")
-            raise ai_mod.AIError(status.message or "Drafting needs Antigravity or Claude.")
+                raise ai_mod.AuthRequiredError(status.message or "Sign in to Antigravity or Claude. Then AI can write the migration.")
+            raise ai_mod.AIError(status.message or "Sign in to Antigravity or Claude.")
         if found is None:
-            raise review.ReviewError(f"The scan found no legacy readers in {path}.")
+            raise review.ReviewError(f"The scan found no code in {path} that reads old data.")
         if not found.legacy_only:
-            raise review.ReviewError(f"{path} must be upgraded with legacy readers before drafting a migration script.")
+            raise review.ReviewError(f"{path} is not upgraded. First, approve new code that can read the old data.")
         if not path.endswith(".py"):
-            raise review.ReviewError("Migration script drafting currently supports Python files only.")
+            raise review.ReviewError("AI can write a migration only for a Python file.")
         asset = self.project.asset(path)
         if not asset.declared or not asset.stored:
-            raise review.ReviewError(f"{path} must be declared with stored = true in pqshift.toml.")
+            raise review.ReviewError(f"In pqshift.toml, set stored = true for {path}.")
         source = review.read_source(self.project, path)
         script_path = migrate.script_relpath(path)
         dest = self.project.state_dir / script_path
