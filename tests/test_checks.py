@@ -96,3 +96,19 @@ def test_check_safe_blocks_indirect_aliasing_and_check_replacement_handles_type_
 
     dh_legacy = PQC_VAULT + "\ndef _legacy_dh():\n    return dh.generate_parameters(2, 2048)\n"
     assert not checks.check_replacement(project, SITE, dh_legacy).passed
+
+
+def test_check_interface_tracks_annotated_constants():
+    before = "ALG: str = 'RSA'\nTIMEOUT: int = 5\n_SECRET: str = 'x'\ndef f(x): return x\n"
+
+    removed = checks.check_interface("ALG: str = 'RSA'\nTIMEOUT: int = 5\ndef f(x): return x\n", "def f(x): return x\n")
+    assert not removed.passed
+    assert "ALG" in removed.detail and "TIMEOUT" in removed.detail
+
+    renamed = checks.check_interface(before, "ALG: str = 'ML-DSA'\nWAIT: int = 5\ndef f(x): return x\n")
+    assert not renamed.passed
+    assert "TIMEOUT" in renamed.detail and "ALG" not in renamed.detail
+
+    unchanged = checks.check_interface(before, "ALG: str = 'ML-DSA'\nTIMEOUT: int = 10\ndef f(x): return x\n")
+    assert unchanged.passed
+    assert "3 public names" in unchanged.detail

@@ -68,6 +68,9 @@ def _interface(source: str) -> dict[str, str]:
             for target in node.targets:
                 if isinstance(target, ast.Name) and not target.id.startswith("_"):
                     found[target.id] = "constant"
+        elif isinstance(node, ast.AnnAssign) and not prefix and node.value is not None:
+            if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
+                found[node.target.id] = "constant"
 
     for node in ast.parse(source).body:
         add(node)
