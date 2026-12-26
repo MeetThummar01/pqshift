@@ -371,3 +371,19 @@ class Signer:
         self._key.public_key().verify(sig, data)
 '''
     assert checks.check_replacement(project, sig_site, stored_attr_signer).passed
+
+
+def test_check_interface_tracks_annotated_constants():
+    before = "ALG: str = 'RSA'\nTIMEOUT: int = 5\n_SECRET: str = 'x'\ndef f(x): return x\n"
+
+    removed = checks.check_interface("ALG: str = 'RSA'\nTIMEOUT: int = 5\ndef f(x): return x\n", "def f(x): return x\n")
+    assert not removed.passed
+    assert "ALG" in removed.detail and "TIMEOUT" in removed.detail
+
+    renamed = checks.check_interface(before, "ALG: str = 'ML-DSA'\nWAIT: int = 5\ndef f(x): return x\n")
+    assert not renamed.passed
+    assert "TIMEOUT" in renamed.detail and "ALG" not in renamed.detail
+
+    unchanged = checks.check_interface(before, "ALG: str = 'ML-DSA'\nTIMEOUT: int = 10\ndef f(x): return x\n")
+    assert unchanged.passed
+    assert "3 public names" in unchanged.detail
