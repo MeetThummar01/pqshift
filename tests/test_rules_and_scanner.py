@@ -93,3 +93,41 @@ def test_codeview_annassign_and_rust_impl_legacy():
     src = "LEGACY_KEY: bytes = b'123'\n"
     assert codeview.scope_at(src, 1) == "LEGACY_KEY"
     assert codeview.in_legacy(["impl LegacySigner {", "    fn verify(&self) {}", "}"], 2)
+
+
+def test_star_and_semicolon_code_lines_are_not_comments_while_block_continuations_are(tmp_path, monkeypatch):
+    assert not rules.COMMENT.match("*key = RSA_generate_key(2048, 65537, 0, 0);")
+    assert not rules.COMMENT.match(";RSA.generate(2048)")
+    assert rules.COMMENT.match(" // comment")
+    assert rules.COMMENT.match(" /* start")
+
+    c_code = (
+        "/*\n"
+        " * uses RSA for signing\n"
+        " * ed25519_sign(sig, msg);\n"
+        " * ML-KEM-768\n"
+        " */\n"
+        "*out = ed25519_sign(sig, msg);\n"
+        ";*ctx = ML_KEM_768();\n"
+    )
+    (tmp_path / "sign.c").write_text(c_code, encoding="utf-8")
+
+    # _extra keeps real code lines starting with * and ignores block-comment continuations.
+    extra = scanner._extra("sign.c", c_code)
+    assert [f.line for f in extra] == [6]
+
+    # _read keeps PQC mentions on lines starting with ; or * outside block comments, ignores inside /* ... */.
+    read = scanner._read(tmp_path, "sign.c", len(c_code))
+    assert read.pqc is not None and read.pqc.line == 7
+
+    # qScan findings on block-comment continuation lines are still filtered out, while real * lines stay.
+    qscan_hits = [
+        scanner.Finding("sign.c", 2, "c-rsa", "RSA", "signature", "high", "RSA", " * uses RSA for signing"),
+        scanner.Finding("sign.c", 6, "c-rsa", "RSA", "kem", "high", "RSA", "*key = RSA_generate_key(2048, 65537, 0, 0);"),
+    ]
+    monkeypatch.setattr(scanner, "run_qscan", lambda root, source, *a: qscan_hits)
+    proj = config.load(tmp_path)
+    report = scanner.survey(proj)
+    assert len(report.sites) == 1
+    assert [f.line for f in report.sites[0].findings] == [6]
+    assert [f.line for f in scanner.findings_in(tmp_path, "sign.c")] == [6]
