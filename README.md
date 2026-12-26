@@ -107,6 +107,13 @@ uv run pytest
 uv run --directory sample_bank --project .. python -m pytest
 ```
 
+To print scanner precision, recall, and role accuracy across the 44 labelled samples in `tests/accuracy/`:
+
+```
+uv run python tests/accuracy/run.py
+uv run pytest tests/test_accuracy.py
+```
+
 ## Keys in the test data
 
 `sample_bank/tests/fixtures/legacy_records.json` holds five test private keys generated for the sample app so tests can verify legacy decryption and signature verification. They protect nothing real.
