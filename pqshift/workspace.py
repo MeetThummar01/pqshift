@@ -3,11 +3,12 @@
 import os
 import threading
 from collections.abc import Callable
+from datetime import date
 
-from pqshift import ai as ai_mod, checks, drafter, plan, ranking, review, scanner, target, triage
+from pqshift import ai as ai_mod, checks, drafter, migrate, milestones, plan, ranking, review, scanner, signing, target, triage
 
 ERRORS = (
-    target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, target.config.ConfigError,
+    target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, signing.SigningError, target.config.ConfigError,
 )
 Progress = Callable[[str], None]
 
@@ -67,9 +68,21 @@ class Workspace:
         with self._lock:
             return ranking.rank(self.project, self.report.sites)
 
+    def approved_paths(self) -> set[str]:
+        with self._lock:
+            return {
+                path
+                for path, record in self.reviews.latest_by_path().items()
+                if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration"
+            }
+
+    def milestones(self, today: date | None = None) -> dict:
+        with self._lock:
+            return milestones.evaluate(self.project, self.ranked, approved_paths=self.approved_paths(), today=today)
+
     def plan(self) -> str:
         with self._lock:
-            return plan.write(self.project, self.ranked, self.report, self.note)
+            return plan.write(self.project, self.ranked, self.report, self.note, approved_paths=self.approved_paths())
 
     def site(self, path: str) -> scanner.Site:
         """Return the scanned file at this path, if a draft makes sense for it."""
@@ -87,23 +100,55 @@ class Workspace:
 
     def draft(self, path: str, run_tests: bool | None = None, progress: Progress = quiet) -> dict:
         """Have AI write a replacement, check it and save it for review."""
-        if not self.ask:
-            if self.ai_status.installed and not self.ai_status.logged_in:
-                raise ai_mod.AuthRequiredError(self.ai_status.message or "Sign in with Google (`pqshift login`) to draft changes.")
-            raise ai_mod.AIError(self.ai_status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
+        with self._lock:
+            ask, status, ai_name, model = self.ask, self.ai_status, self.ai_name, self.model
+        if not ask:
+            if status.installed and not status.logged_in:
+                raise ai_mod.AuthRequiredError(status.message or "Sign in with Google (`pqshift login`) to draft changes.")
+            raise ai_mod.AIError(status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
         site = self.site(path)
         project = self.project if run_tests is None else self.project.with_tests(run_tests)
         before = review.read_source(project, site.path)
         last = self.reviews.latest(site.path)
         reason = last["reason"] if last and last["status"] == review.REJECTED else ""
-        result = drafter.write_draft(project, site, before, self.ask, self.ai_name, reason, progress, model=self.model)
+        result = drafter.write_draft(project, site, before, ask, ai_name, reason, progress, model=model)
         return self.reviews.save(site, before, result)
 
-    def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
+    def migrate_draft(self, path: str, progress: Progress = quiet) -> dict:
+        """Draft a standalone migration script for an already-upgraded stored-data Python file."""
+        path = path.replace("\\", "/")
         with self._lock:
-            record = self.reviews.approve(draft_id, reviewer, seen_sha256)
-            for path in (record["path"], *(edit["path"] for edit in record.get("edits", []))):
-                scanner.rescan(self.project, self.report, path)
+            ask, status, ai_name, model = self.ask, self.ai_status, self.ai_name, self.model
+            found = next((s for s in (*self.report.sites, *self.report.waiting, *self.report.leave) if s.path == path), None)
+        if not ask:
+            if status.installed and not status.logged_in:
+                raise ai_mod.AuthRequiredError(status.message or "Sign in with Google (`pqshift login`) to draft migrations.")
+            raise ai_mod.AIError(status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
+        if found is None:
+            raise review.ReviewError(f"The scan found no legacy readers in {path}.")
+        if not found.legacy_only:
+            raise review.ReviewError(f"{path} must be upgraded with legacy readers before drafting a migration script.")
+        if not path.endswith(".py"):
+            raise review.ReviewError("Migration script drafting currently supports Python files only.")
+        asset = self.project.asset(path)
+        if not asset.declared or not asset.stored:
+            raise review.ReviewError(f"{path} must be declared with stored = true in pqshift.toml.")
+        source = review.read_source(self.project, path)
+        script_path = migrate.script_relpath(path)
+        dest = self.project.state_dir / script_path
+        before = dest.read_bytes().decode("utf-8") if dest.exists() else ""
+        last = self.reviews.latest(script_path)
+        reason = last["reason"] if last and last["status"] == review.REJECTED else ""
+        result = migrate.draft_migration(self.project, found, source, ask, ai_name, reason, progress, model=model)
+        return self.reviews.save(found, before, result, kind="migration", source_path=path)
+
+    def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
+        record = self.reviews.approve(draft_id, reviewer, seen_sha256)
+        paths = [] if record.get("kind") == "migration" else [record["path"], *(edit["path"] for edit in record.get("edits", []))]
+        rescanned = {path: scanner.findings_in(self.project.root, path) for path in paths}
+        with self._lock:
+            for path in paths:
+                scanner.rescan(self.project, self.report, path, findings=rescanned[path])
             for site in self.report.sites:
                 site.step = site.step or triage.default_step(site, self.project)
             return record

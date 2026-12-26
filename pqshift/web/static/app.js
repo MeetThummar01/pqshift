@@ -1,11 +1,12 @@
 const token = document.querySelector('meta[name="token"]').content;
 const byId = (id) => document.getElementById(id);
-let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, aside: [], opening: {} };
+let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}, items: [], log: [], jobs: {}, aside: [], opening: {}, milestones: null };
 let selected = decodeURIComponent(location.hash.slice(1)) || null;
 let polling = null;
 let pollSeq = 0;
 let startLoginKey = "";
 let lastOpeningError = "";
+let pendingDetailRender = false;
 
 // Builds elements with text nodes only. Code and AI text must never be parsed as HTML.
 function h(tag, props = {}, ...children) {
@@ -64,6 +65,7 @@ async function refresh() {
 }
 
 const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "done" };
+const milestoneTone = { Done: "done", "On track": "done", "At risk": "next", Overdue: "now" };
 
 function loginStateKey() {
   const ai = state.ai || {};
@@ -232,6 +234,7 @@ async function cancelGoogleLogin() {
 }
 
 function render() {
+  pendingDetailRender = false;
   const busy = state.opening.running;
   byId("start").hidden = busy || Boolean(state.project);
   renderAiBanner(byId("ai-start"));
@@ -245,6 +248,7 @@ function render() {
   byId("headline").textContent = state.headline + (done ? ` ${done} upgraded.` : "");
   byId("note").textContent = state.note;
   byId("note").hidden = !state.note;
+  renderMilestones();
   byId("queue").hidden = !state.items.length;
   byId("queue").replaceChildren(...state.items.map(queueRow));
   const item = state.items.find((i) => i.path === selected);
@@ -405,18 +409,51 @@ function decisionForm(draft) {
 }
 
 function diffView(text) {
-  const box = h("pre", { className: "diff", tabIndex: 0 }, text.split("\n").slice(2).map((line) =>
-    h("div", { className: line.startsWith("@@") ? "mark" : line[0] === "+" ? "add" : line[0] === "-" ? "cut" : "" }, line || " ")));
+  const box = h("pre", { className: "diff", tabIndex: 0 }, text.split("\n").slice(2).map((line) => {
+    const cls = line.startsWith("@@") || line.startsWith("--- ") || line.startsWith("+++ ")
+      ? "mark"
+      : line[0] === "+" ? "add" : line[0] === "-" ? "cut" : "";
+    return h("div", { className: cls }, line || " ");
+  }));
   box.setAttribute("aria-label", "Changes, line by line");
   return box;
 }
 
 const when = (time) => new Date(time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 
+function renderMilestones() {
+  const box = byId("milestones");
+  const ms = state.milestones;
+  if (!ms || !Array.isArray(ms.items) || !ms.items.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  box.replaceChildren(
+    h("p", { className: "soft" }, ms.notice),
+    h("div", { className: "milestone-grid" }, ms.items.map((m) =>
+      h("div", { className: "milestone-card" },
+        h("div", { className: "milestone-head" },
+          h("strong", {}, `${m.label} (${m.deadline})`),
+          h("span", { className: `milestone-status ${milestoneTone[m.status] || "plan"}` }, m.status)),
+        h("div", { className: "soft" }, `${m.scope}. ${m.upgraded}/${m.total} upgraded, ${m.remaining} left, ${m.days_left} days left.`))))
+  );
+}
+
 function renderLog() {
+  const sigLabels = { valid: ["Signed", "done"], invalid: ["Invalid signature", "now"], unsigned: ["Unsigned", "soft"] };
   byId("log-title").textContent = state.log_intact === false ? "Decision log. Warning: someone has edited it." : `Decision log (${state.log.length})`;
-  byId("log").replaceChildren(...state.log.map((e) =>
-    h("tr", {}, h("td", {}, when(e.time)), h("td", {}, e.event), h("td", {}, e.path), h("td", {}, e.by), h("td", {}, e.reason || ""))));
+  byId("log").replaceChildren(...state.log.map((e) => {
+    const [label, cls] = sigLabels[e.signature_status] || sigLabels.unsigned;
+    return h("tr", {},
+      h("td", {}, when(e.time)),
+      h("td", {}, e.event),
+      h("td", {}, e.path),
+      h("td", {}, e.by),
+      h("td", { className: cls }, label),
+      h("td", {}, e.reason || ""));
+  }));
 }
 
 // While a scan or a draft runs, update its progress line. Redraw fully only when a phase shifts or a job ends,
@@ -469,6 +506,7 @@ function watchJobs() {
           renderAiBanner(byId("ai-start"));
           byId("queue").replaceChildren(...state.items.map(queueRow));
           renderLog();
+          pendingDetailRender = true;
         }
         watchJobs();
       } else {
@@ -505,5 +543,12 @@ byId("open").onsubmit = (event) => {
   openProject(byId("target").value);
 };
 for (const button of document.querySelectorAll("[data-target]")) button.onclick = () => openProject(button.dataset.target);
+
+byId("detail").addEventListener("focusout", (event) => {
+  if (pendingDetailRender && (!event.relatedTarget || !byId("detail").contains(event.relatedTarget))) {
+    pendingDetailRender = false;
+    render();
+  }
+});
 
 refresh();

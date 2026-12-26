@@ -2,15 +2,21 @@
 
 import argparse
 import difflib
+import json
 import os
 import sys
 from pathlib import Path
 
-from pqshift import antigravity, plan, review, target
+from pqshift import antigravity, export, plan, review, signing, target
 from pqshift.workspace import ERRORS, Workspace
 
-COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login")
+COMMANDS = ("web", "scan", "plan", "export", "draft", "migrate-draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login", "keygen")
 AI = ["auto", "antigravity", "agy", "api", "claude-code", "off"]
+FAIL_ON_BANDS = {
+    "fix-now": {"Fix now"},
+    "fix-next": {"Fix now", "Fix next"},
+    "plan": {"Fix now", "Fix next", "Plan"},
+}
 
 
 def _looks_like_target(arg: str) -> bool:
@@ -72,15 +78,24 @@ def _parser() -> argparse.ArgumentParser:
     web.add_argument("--port", type=int, default=8420)
     web.add_argument("--no-browser", action="store_true", help="print the address instead of opening it")
     add_ai(web)
-    add_ai(add("scan", "print what to fix, most urgent first"))
+    scan_cmd = add("scan", "print what to fix, most urgent first")
+    scan_cmd.add_argument("--fail-on", choices=tuple(FAIL_ON_BANDS), default="", help="exit 3 if any unupgraded finding is at or above this band")
+    add_ai(scan_cmd)
     written = add("plan", "write the upgrade plan as Markdown")
     written.add_argument("-o", "--output", type=Path, help="file to write (default: print it)")
     add_ai(written)
+    exported = add("export", "export scan results as CycloneDX CBOM or SARIF JSON")
+    exported.add_argument("--format", required=True, choices=("cyclonedx", "sarif"), help="export format")
+    exported.add_argument("-o", "--output", type=Path, help="file to write (default: print it)")
+    add_ai(exported)
     draft = add("draft", "have AI draft replacements and check them")
     draft.add_argument("files", nargs="*", help="files from the scan, such as bank/kyc.py")
     draft.add_argument("--top", type=int, default=0, metavar="N", help="draft the N most urgent files")
-    draft.add_argument("--run-tests", action="store_true", default=None, help="also run the project's tests, which runs its code on this computer")
+    draft.add_argument("--run-tests", action=argparse.BooleanOptionalAction, default=None, help="run (or skip) the project's tests, which runs its code on this computer")
     add_ai(draft)
+    mig = add("migrate-draft", "draft a standalone migration script for stored legacy records")
+    mig.add_argument("--file", required=True, dest="file", help="upgraded file from the scan, such as bank/card_vault.py")
+    add_ai(mig)
     for name, text in (("show", "print a draft's diff and checks"), ("approve", "apply a draft"), ("reject", "turn a draft down")):
         command = add(name, text)
         command.add_argument("draft_id")
@@ -96,6 +111,8 @@ def _parser() -> argparse.ArgumentParser:
     setup_cmd.add_argument("--force", action="store_true", help="re-download even if already installed")
     sign_in = commands.add_parser("login", help="sign in with your Google Account via Antigravity", description="Sign in with your Google Account via Antigravity.")
     sign_in.add_argument("--no-browser", action="store_true", help="use terminal link-and-code flow instead of opening a browser")
+    keygen_cmd = commands.add_parser("keygen", help="create an ML-DSA-65 signing key for a reviewer", description="Create an ML-DSA-65 signing key for a reviewer.")
+    keygen_cmd.add_argument("--name", required=True, help="reviewer's full name")
     return parser
 
 
@@ -113,15 +130,20 @@ def _run(args) -> int:
         st = antigravity.login(no_browser=no_browser, progress=_say)
         print(f"Signed in with Antigravity ({st.account})." if st.account else "Signed in with Antigravity.")
         return 0
+    if args.command == "keygen":
+        path, fingerprint = signing.generate_key(args.name)
+        print(f"Saved ML-DSA-65 key to {path}")
+        print(f"Public key fingerprint: {fingerprint}")
+        return 0
     if args.command == "web":
         from pqshift.web.app import serve
 
         no_browser = args.no_browser or os.environ.get("PQSHIFT_NO_BROWSER") == "1"
         serve(args.target, args.port, args.ai, open_browser=not no_browser, model=args.model, host=args.host)
         return 0
-    if args.command in ("scan", "plan", "draft"):
+    if args.command in ("scan", "plan", "export", "draft", "migrate-draft"):
         space = Workspace(args.target, args.ai, getattr(args, "run_tests", None), _say, model=args.model)
-        return {"scan": _scan, "plan": _plan, "draft": _draft}[args.command](space, args)
+        return {"scan": _scan, "plan": _plan, "export": _export, "draft": _draft, "migrate-draft": _migrate_draft}[args.command](space, args)
     if args.command == "diff":
         patch = target.diff_project(args.target)
         print(patch, end="" if patch.endswith("\n") or not patch else "\n")
@@ -149,8 +171,10 @@ def _run(args) -> int:
         print("Rejected. The next draft will be told why.")
         return 0
     entries, intact = reviews.history()
+    sig_labels = {"valid": "signed:valid", "invalid": "signed:INVALID", "unsigned": "unsigned"}
     for entry in entries:
-        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  {entry['draft']}")
+        marker = sig_labels.get(entry.get("signature_status", "unsigned"), "unsigned")
+        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  [{marker}]  {entry['draft']}")
     print("The log is intact." if intact else "WARNING: someone has edited the log.")
     return 0 if intact else 1
 
@@ -161,13 +185,50 @@ def _scan(space: Workspace, args) -> int:
     for item in ranked:
         band = "Upgraded" if item.site.legacy_only else item.band
         print(f"{item.score:>3}  {band:<9} {item.site.path}")
-        print(f"               {item.asset.data}. {'' if item.site.legacy_only else item.site.step}")
+        if item.site.legacy_only:
+            next_step = ""
+        elif item.site.review_note:
+            next_step = f"{item.site.review_note}. {item.site.step}"
+        else:
+            next_step = item.site.step
+        print(f"               {item.asset.data}. {next_step}")
     for reason, paths in plan.groups(report.waiting):
         print(f"\nWaiting for others, {len(paths)} files such as {paths[0]}\n               {reason}")
     if report.leave:
         print(f"\nNo change needed in {len(report.leave)} files, according to AI.")
+    ms = space.milestones()
+    print(f"\n{ms['notice']}")
+    for item in ms["items"]:
+        print(
+            f"  {item['label']:<22} {item['deadline']}  "
+            f"{item['upgraded']}/{item['total']} upgraded, {item['remaining']} left, "
+            f"{item['days_left']} days left  [{item['status']}]"
+        )
     if space.note:
         print(f"\n{space.note}")
+    fail_on = getattr(args, "fail_on", "")
+    if fail_on:
+        failing = [item for item in ranked if not item.site.legacy_only and item.band in FAIL_ON_BANDS[fail_on]]
+        if failing:
+            names = ", ".join(item.site.path for item in failing[:5])
+            more = f" and {len(failing) - 5} more" if len(failing) > 5 else ""
+            print(
+                f"Scan gate failed (--fail-on {fail_on}): {len(failing)} unupgraded item(s) at or above {fail_on}: {names}{more}.",
+                file=sys.stderr,
+            )
+            return 3
+    return 0
+
+
+def _export(space: Workspace, args) -> int:
+    payload = export.to_cyclonedx(space) if args.format == "cyclonedx" else export.to_sarif(space)
+    text = json.dumps(payload, indent=2) + "\n"
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding="utf-8", newline="\n")
+        print(f"Wrote {args.output.resolve()}")
+    else:
+        print(text, end="")
     return 0
 
 
@@ -205,6 +266,14 @@ def _draft(space: Workspace, args) -> int:
     if len(files) > 1:
         print(f"\nFinished {len(files)} files: {len(saved)} ready, {len(failed)} failed or errored.")
     return 1 if failed else 0
+
+
+def _migrate_draft(space: Workspace, args) -> int:
+    record = space.migrate_draft(args.file, _say)
+    print(f"\n{record['path']}")
+    _print_checks(record)
+    print(f"Draft {record['id']} is {record['status']}. Read it with: pqshift show {args.target} {record['id']}")
+    return 0 if record["status"] == review.READY else 1
 
 
 def _show(record: dict) -> None:

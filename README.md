@@ -65,9 +65,14 @@ The same workflow runs in a terminal:
 ```
 uv run pqshift setup
 uv run pqshift login
+uv run pqshift keygen --name "Your name"
 uv run pqshift scan <target>
+uv run pqshift scan <target> --fail-on fix-now
+uv run pqshift export <target> --format cyclonedx --ai off -o cbom.json
+uv run pqshift export <target> --format sarif --ai off -o pqshift.sarif
 uv run pqshift plan <target> -o plan.md
 uv run pqshift draft <target> --top 3 --run-tests
+uv run pqshift migrate-draft <target> --file <path>
 uv run pqshift show <target> <draft-id>
 uv run pqshift approve <target> <draft-id> --by "Your name"
 uv run pqshift reject <target> <draft-id> --by "Your name" --reason "Why"
@@ -77,6 +82,29 @@ uv run pqshift log <target>
 ```
 
 For GitHub targets, pqshift clones into `~/.pqshift/repos` and stores state outside the clone so target repositories cannot ship pre-approved drafts or tamper with the log.
+
+## Run in GitHub Actions
+
+```yaml
+name: pqshift
+on: [pull_request]
+jobs:
+  pqc-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run pqshift export . --format sarif --ai off -o pqshift.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: pqshift.sarif
+      - run: uv run pqshift scan . --ai off --fail-on fix-now
+```
 
 ## How it works
 
@@ -93,6 +121,8 @@ For GitHub targets, pqshift clones into `~/.pqshift/repos` and stores state outs
 
 You can override guesses in `pqshift.toml`. Undescribed files without filename clues default to restricted sensitivity so nothing drops to the bottom silently. The default break year is 2035, matching [NIST IR 8547](https://nvlpubs.nist.gov/nistpubs/ir/2026/NIST.IR.8547.pdf). When AI is enabled, it reads up to the 120 highest-risk files to describe what they protect and move third-party dependencies into the waiting list.
 
+**Proposed RBI milestone tracking.** `pqshift scan`, `pqshift plan`, and the web review page also show progress against the RBI expert panel consultation proposals (December 2026): high-priority systems (`Fix now`) by `2028-12-31` and wider adoption (all other items) by `2029-12-31`. These dates are proposals, not final rules, and you can override them in `pqshift.toml` under `[milestones]` (`priority_deadline` and `final_deadline` in `YYYY-MM-DD`). Each milestone is marked `Done`, `On track`, `At risk`, or `Overdue` based on `policy.migration_years`.
+
 **The draft and checks.** The model receives the target file, nearby callers and callees, and build files, with zero filesystem or shell tools enabled, then returns a replacement file and optional build dependency edits. Before anyone can approve a draft, pqshift runs automated checks in order:
 
 1. Syntax validation, using AST for Python or language tools like `node`, `gofmt`, `javac`, `rustfmt`, `php`, and `ruby` when installed.
@@ -102,21 +132,28 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 5. A clean rescan of the file outside legacy helpers.
 6. The project's own tests on a temporary copy, off by default unless you pass `--run-tests` or tick the box in the web UI.
 
-**The approval.** Approval verifies that neither the draft nor the source file changed after review, re-runs the checks, writes atomically, and appends to a hash-chained `log.jsonl`.
+**The approval.** Approval verifies that neither the draft nor the source file changed after review, re-runs the checks, writes atomically, and appends to a hash-chained `log.jsonl`. If you create an ML-DSA-65 reviewer key with `pqshift keygen --name "Your name"` (saved under `$PQSHIFT_HOME/reviewers/` with `0600` permissions on POSIX), approvals and rejections also carry the public key and an ML-DSA-65 signature over the entry's canonical JSON. Set `require_signed_approval = true` under `[policy]` in `pqshift.toml` to reject unsigned approvals.
 
 ## Limits to know before running on real bank code
 
-- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data.
+- **Old records stay vulnerable.** Legacy readers keep RSA and ECC working for existing ciphertexts until you re-encrypt stored data. For already-upgraded Python files with `stored = true` in `pqshift.toml`, `pqshift migrate-draft <target> --file <path>` asks AI to draft a standalone migration script, runs static safety checks, and writes approved scripts under `<state>/migrations/` (never into your project source tree). pqshift never reads, writes, or runs migrations against your real stored data; you run the approved script yourself, starting with its default dry run.
 - **Single-file drafting.** pqshift edits one source file plus build files per draft. Coupled files that share typed classical keys across modules still need coordinated changes noted in `before_release`.
 - **Checks are not a sandbox.** Enabling `--run-tests` runs the target project's test suite and AI-written code on your machine. Run untrusted repositories inside an isolated VM or container.
 - **Code goes to your AI provider.** Target files and related project files are sent to Google Antigravity or Anthropic unless you pass `--ai off`.
-- **Reviewer names are unverified.** Anyone at the keyboard can enter any name, and anyone with disk write access can rewrite `log.jsonl`.
+- **Approval signatures and log limits.** Without a key, anyone at the keyboard can enter any reviewer name. With an ML-DSA-65 key, a signature shows that the holder of the key approved, not who the person is, and deleting the last log entries is not detected unless the latest log hash is published somewhere else.
 
 ## Run the tests
 
 ```
 uv run pytest
 uv run --directory sample_bank --project .. python -m pytest
+```
+
+To print scanner precision, recall, and role accuracy across the 44 labelled samples in `tests/accuracy/`:
+
+```
+uv run python tests/accuracy/run.py
+uv run pytest tests/test_accuracy.py
 ```
 
 ## Keys in the test data

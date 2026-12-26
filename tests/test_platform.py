@@ -69,3 +69,15 @@ def test_go_mod_and_summarise():
         platform.Runtime("runtime-node", platform.OLD, "Node 20", "step", [("Dockerfile", 1, "")]),
     ])
     assert len(settled) == 1 and settled[0].verdict == platform.OLD
+
+
+def test_platform_node_ranges_cargo_lock_and_compose_defaults():
+    assert platform.read_file("package.json", '{"engines": {"node": "22 || 24"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK
+    assert platform.read_file(".nvmrc", "22\n")[0].verdict == platform.CHECK
+
+    cargo_lock = '[[package]]\nname = "rustls"\nversion = "0.23.30"\n\n[[package]]\nname = "rustls"\nversion = "0.21.12"\n'
+    assert platform.read_file("Cargo.lock", cargo_lock)[0].verdict == platform.OLD
+
+    compose = "services:\n  api:\n    image: ${API_IMAGE:-node:20-alpine}\n"
+    assert platform.read_file("compose.yaml", compose)[0].verdict == platform.OLD

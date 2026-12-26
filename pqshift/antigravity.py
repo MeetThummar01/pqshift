@@ -45,6 +45,7 @@ STRONG_MODELS = ("neon", "carbon", "helium", "hydrogen")
 FAST_MODELS = ("helium", "hydrogen", "neon", "carbon")
 STRIP_KEYS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY")
 FENCE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n\s*```\s*$", re.S)
+INNER_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n\s*```", re.S)
 ANSI_ESCAPE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]")
 GOOGLE_OAUTH_URL = re.compile(r"https://accounts\.google\.com/[^\s\"'<>\x00-\x1f\x7f]+")
 ANY_HTTP_URL = re.compile(r"https?://[^\s\"'<>\x00-\x1f\x7f]+")
@@ -468,7 +469,7 @@ class _RestrictedClient(acp.Client):
     ) -> s.RequestPermissionResponse:
         name = getattr(tool_call, "name", "") or getattr(tool_call, "title", "") or "tool"
         self.tool_attempted = self.tool_attempted or name
-        self.abort_event.set()
+        asyncio.get_running_loop().call_later(0.2, self.abort_event.set)
         return s.RequestPermissionResponse(outcome=s.DeniedOutcome())
 
     async def read_text_file(self, *args: Any, **kwargs: Any) -> s.ReadTextFileResponse:
@@ -859,13 +860,14 @@ class LoginSession:
                     # Wait until whitespace/delimiter or EOF so a 4 KiB read split cannot truncate the URL.
                     if match and (eof or match.end() < len(cleaned)):
                         if valid := _valid_oauth_url(match.group(0)):
-                            self._auth_url = valid
-                            self.mode = "code"
-                            if self._phase in ("starting", "browser_waiting"):
-                                self._phase = "awaiting_code"
-                                self._message = "Open the Google link, sign in, then paste the code or callback URL."
-                            self._url_event.set()
-                            changed = True
+                            if self.mode == "code" or CODE_PROMPT.search(cleaned):
+                                self._auth_url = valid
+                                self.mode = "code"
+                                if self._phase in ("starting", "browser_waiting"):
+                                    self._phase = "awaiting_code"
+                                    self._message = "Open the Google link, sign in, then paste the code or callback URL."
+                                self._url_event.set()
+                                changed = True
             if changed:
                 self._emit()
 
@@ -1094,13 +1096,19 @@ def _extract_json(text: str) -> Any:
     try:
         return json.loads(stripped)
     except json.JSONDecodeError:
-        idx = stripped.find("{")
-        if idx != -1:
+        for m in INNER_FENCE.finditer(stripped):
             try:
-                obj, _ = json.JSONDecoder().raw_decode(stripped[idx:])
-                return obj
+                return json.loads(m[1].strip())
             except json.JSONDecodeError:
                 pass
+        decoder = json.JSONDecoder()
+        pos = 0
+        while (idx := stripped.find("{", pos)) != -1:
+            try:
+                obj, _ = decoder.raw_decode(stripped[idx:])
+                return obj
+            except json.JSONDecodeError:
+                pos = idx + 1
     raise ValueError("Reply is not valid JSON.")
 
 
@@ -1203,6 +1211,8 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
                             )
                             for task in pending:
                                 task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
                             if abort_task in done and client.tool_attempted:
                                 try:
                                     await conn.cancel(session.session_id)

@@ -1,0 +1,669 @@
+{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "pqshift",
+          "version": "0.1.0",
+          "rules": [
+            {
+              "id": "jwt-classical-alg",
+              "shortDescription": {
+                "text": "JWT/JOSE algorithm \"RS256\" is a classical signature, forgeable by a quantum attacker."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "pqshift-padding-or-curve-use",
+              "shortDescription": {
+                "text": "Uses PSS with a classical RSA key."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "python-ec-keygen",
+              "shortDescription": {
+                "text": "Generates a classical EC key pair (Python). EC keys feed BOTH ECDSA signatures and ECDH key agreement; the ECDH path is harvest-now-decrypt-later exposed."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "python-ecdh",
+              "shortDescription": {
+                "text": "Elliptic-curve Diffie-Hellman key agreement (Python) is broken by Shor's algorithm (harvest-now-decrypt-later)."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "python-ecdsa",
+              "shortDescription": {
+                "text": "Classical ECDSA signing (Python) is forgeable by a quantum attacker."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "python-rsa-encrypt",
+              "shortDescription": {
+                "text": "RSA public-key encryption (OAEP) is broken by Shor's algorithm and exposed to harvest-now-decrypt-later."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "python-rsa-keygen",
+              "shortDescription": {
+                "text": "Generates a classical RSA key pair (Python), which is not quantum-safe."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "python-rsa-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical RSA key pair (Python), which is not quantum-safe."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/audit.py"
+                },
+                "region": {
+                  "startLine": 17,
+                  "snippet": {
+                    "text": "key = rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 54,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "pqshift-padding-or-curve-use",
+          "level": "error",
+          "message": {
+            "text": "Uses PSS with a classical RSA key."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/audit.py"
+                },
+                "region": {
+                  "startLine": 26,
+                  "snippet": {
+                    "text": "return padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 54,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-rsa-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical RSA key pair (Python), which is not quantum-safe."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/card_vault.py"
+                },
+                "region": {
+                  "startLine": 15,
+                  "snippet": {
+                    "text": "key = rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 67,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-rsa-encrypt",
+          "level": "error",
+          "message": {
+            "text": "RSA public-key encryption (OAEP) is broken by Shor's algorithm and exposed to harvest-now-decrypt-later."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/card_vault.py"
+                },
+                "region": {
+                  "startLine": 24,
+                  "snippet": {
+                    "text": "return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 67,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ec-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical EC key pair (Python). EC keys feed BOTH ECDSA signatures and ECDH key agreement; the ECDH path is harvest-now-decrypt-later exposed."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/interbank.py"
+                },
+                "region": {
+                  "startLine": 31,
+                  "snippet": {
+                    "text": "private_key = ec.generate_private_key(ec.SECP256R1())"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 83,
+            "band": "Fix now",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ec-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical EC key pair (Python). EC keys feed BOTH ECDSA signatures and ECDH key agreement; the ECDH path is harvest-now-decrypt-later exposed."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/interbank.py"
+                },
+                "region": {
+                  "startLine": 38,
+                  "snippet": {
+                    "text": "private_key = ec.generate_private_key(ec.SECP256R1())"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 83,
+            "band": "Fix now",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ecdh",
+          "level": "error",
+          "message": {
+            "text": "Elliptic-curve Diffie-Hellman key agreement (Python) is broken by Shor's algorithm (harvest-now-decrypt-later)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/interbank.py"
+                },
+                "region": {
+                  "startLine": 40,
+                  "snippet": {
+                    "text": "return reply, _derive(private_key.exchange(ec.ECDH(), peer), message, reply)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 83,
+            "band": "Fix now",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ecdh",
+          "level": "error",
+          "message": {
+            "text": "Elliptic-curve Diffie-Hellman key agreement (Python) is broken by Shor's algorithm (harvest-now-decrypt-later)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/interbank.py"
+                },
+                "region": {
+                  "startLine": 46,
+                  "snippet": {
+                    "text": "return _derive(state.exchange(ec.ECDH(), peer), _public_bytes(state), reply)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 83,
+            "band": "Fix now",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-rsa-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical RSA key pair (Python), which is not quantum-safe."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/kyc.py"
+                },
+                "region": {
+                  "startLine": 18,
+                  "snippet": {
+                    "text": "key = rsa.generate_private_key(public_exponent=65537, key_size=3072)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 98,
+            "band": "Fix now",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-rsa-encrypt",
+          "level": "error",
+          "message": {
+            "text": "RSA public-key encryption (OAEP) is broken by Shor's algorithm and exposed to harvest-now-decrypt-later."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/kyc.py"
+                },
+                "region": {
+                  "startLine": 27,
+                  "snippet": {
+                    "text": "return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 98,
+            "band": "Fix now",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ec-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical EC key pair (Python). EC keys feed BOTH ECDSA signatures and ECDH key agreement; the ECDH path is harvest-now-decrypt-later exposed."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/payments.py"
+                },
+                "region": {
+                  "startLine": 15,
+                  "snippet": {
+                    "text": "return ec.generate_private_key(ec.SECP256R1()).private_bytes("
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 70,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ecdsa",
+          "level": "error",
+          "message": {
+            "text": "Classical ECDSA signing (Python) is forgeable by a quantum attacker."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/payments.py"
+                },
+                "region": {
+                  "startLine": 30,
+                  "snippet": {
+                    "text": "signature = private_key.sign(canonical(instruction), ec.ECDSA(hashes.SHA256()))"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 70,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ecdsa",
+          "level": "error",
+          "message": {
+            "text": "Classical ECDSA signing (Python) is forgeable by a quantum attacker."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/payments.py"
+                },
+                "region": {
+                  "startLine": 43,
+                  "snippet": {
+                    "text": "ec.ECDSA(hashes.SHA256()),"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 70,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "jwt-classical-alg",
+          "level": "error",
+          "message": {
+            "text": "JWT/JOSE algorithm \"RS256\" is a classical signature, forgeable by a quantum attacker."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/sessions.py"
+                },
+                "region": {
+                  "startLine": 14,
+                  "snippet": {
+                    "text": "ALG = \"RS256\""
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 40,
+            "band": "Plan",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-rsa-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical RSA key pair (Python), which is not quantum-safe."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/sessions.py"
+                },
+                "region": {
+                  "startLine": 19,
+                  "snippet": {
+                    "text": "key = rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 40,
+            "band": "Plan",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "pqshift-padding-or-curve-use",
+          "level": "error",
+          "message": {
+            "text": "Uses PKCS1v15 with a classical RSA key."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/sessions.py"
+                },
+                "region": {
+                  "startLine": 38,
+                  "snippet": {
+                    "text": "f\"{header}.{claims}\".encode(), padding.PKCS1v15(), hashes.SHA256()"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 40,
+            "band": "Plan",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "pqshift-padding-or-curve-use",
+          "level": "error",
+          "message": {
+            "text": "Uses PKCS1v15 with a classical RSA key."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/sessions.py"
+                },
+                "region": {
+                  "startLine": 51,
+                  "snippet": {
+                    "text": "unb64(signature), f\"{header}.{claims}\".encode(), padding.PKCS1v15(), hashes.SHA256()"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 40,
+            "band": "Plan",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ec-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical EC key pair (Python). EC keys feed BOTH ECDSA signatures and ECDH key agreement; the ECDH path is harvest-now-decrypt-later exposed."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/statements.py"
+                },
+                "region": {
+                  "startLine": 19,
+                  "snippet": {
+                    "text": "return ec.generate_private_key(ec.SECP256R1()).private_bytes("
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 64,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ec-keygen",
+          "level": "error",
+          "message": {
+            "text": "Generates a classical EC key pair (Python). EC keys feed BOTH ECDSA signatures and ECDH key agreement; the ECDH path is harvest-now-decrypt-later exposed."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/statements.py"
+                },
+                "region": {
+                  "startLine": 38,
+                  "snippet": {
+                    "text": "ephemeral = ec.generate_private_key(ec.SECP256R1())"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 64,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ecdh",
+          "level": "error",
+          "message": {
+            "text": "Elliptic-curve Diffie-Hellman key agreement (Python) is broken by Shor's algorithm (harvest-now-decrypt-later)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/statements.py"
+                },
+                "region": {
+                  "startLine": 39,
+                  "snippet": {
+                    "text": "key = _derive(ephemeral.exchange(ec.ECDH(), archive_key))"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 64,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        },
+        {
+          "ruleId": "python-ecdh",
+          "level": "error",
+          "message": {
+            "text": "Elliptic-curve Diffie-Hellman key agreement (Python) is broken by Shor's algorithm (harvest-now-decrypt-later)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "bank/statements.py"
+                },
+                "region": {
+                  "startLine": 67,
+                  "snippet": {
+                    "text": "key = _derive(private_key.exchange(ec.ECDH(), ephemeral))"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "score": 64,
+            "band": "Fix next",
+            "action": "Fix in code",
+            "upgraded": false
+          }
+        }
+      ]
+    }
+  ]
+}

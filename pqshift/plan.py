@@ -1,8 +1,10 @@
 """Writes the upgrade plan as Markdown."""
 
 from collections import Counter
+from collections.abc import Iterable
 from datetime import date
 
+from pqshift import milestones
 from pqshift.config import Project
 from pqshift.ranking import Ranked
 from pqshift.scanner import Report
@@ -41,19 +43,41 @@ def headline(ranked: list[Ranked], report: Report) -> str:
     return f"{len(todo)} to fix: " + ", ".join(f"{bands[b]} {b.lower()}" for b in ("Fix now", "Fix next", "Plan") if bands[b]) + "."
 
 
-def write(project: Project, ranked: list[Ranked], report: Report, note: str = "") -> str:
+def write(
+    project: Project,
+    ranked: list[Ranked],
+    report: Report,
+    note: str = "",
+    approved_paths: Iterable[str] = (),
+    today: date | None = None,
+) -> str:
     todo = [r for r in ranked if not r.site.legacy_only]
+    ms = milestones.evaluate(project, ranked, approved_paths=approved_paths, today=today)
     out = [
         f"# Post-quantum upgrade plan for {project.name}", "",
         f"{date.today():%d %B %Y}. pqshift read {report.files:,} files in {report.seconds:.0f} seconds. {headline(ranked, report)}", "",
     ]
     if note:
         out += [_plain(note), ""]
+    out += [
+        "## Proposed RBI milestones (not final rules)",
+        "",
+        ms["notice"] + ' Priority covers the "Fix now" band; wider adoption covers all other items.',
+        "",
+        "| Milestone | Scope | Deadline | Total | Upgraded | Remaining | Days left | Status |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for item in ms["items"]:
+        out.append(
+            f"| {item['label']} | {_plain(item['scope'])} | {item['deadline']} | {item['total']} | {item['upgraded']} | {item['remaining']} | {item['days_left']} | {item['status']} |"
+        )
+    out.append("")
     if todo:
         out += ["## What to fix, most urgent first", "", "| # | Score | When | File | What it protects | Next step |", "|---|---|---|---|---|---|"]
         for number, item in enumerate(todo[:LIMIT], 1):
+            step_text = f"{item.site.review_note}. {item.site.step}" if item.site.review_note else item.site.step
             out.append(
-                f"| {number} | {item.score} | {item.band} | {_code(item.site.path)} | {_plain(item.asset.data)} | {_plain(item.site.step)} |"
+                f"| {number} | {item.score} | {item.band} | {_code(item.site.path)} | {_plain(item.asset.data)} | {_plain(step_text)} |"
             )
         if len(todo) > LIMIT:
             out += ["", f"{len(todo) - LIMIT} more are in the review page."]

@@ -1,17 +1,20 @@
 """Saves drafts and applies one only after a named person approves it."""
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from difflib import unified_diff
 from pathlib import Path
 
-from pqshift import checks
+from pqshift import checks, migrate, signing
 from pqshift.checks import Edit
 from pqshift.config import Project
 from pqshift.drafter import Draft
@@ -20,6 +23,19 @@ from pqshift.scanner import Finding, Site
 READY, FAILED, APPROVED, REJECTED = "ready", "failed", "approved", "rejected"
 TESTS = "The project's tests pass"
 _lock = threading.RLock()
+_held_file_locks = threading.local()
+_approve_locks_guard = threading.Lock()
+_approve_locks: dict[Path, threading.RLock] = {}
+
+
+def _approval_lock(state_dir: Path) -> threading.RLock:
+    key = state_dir.resolve()
+    with _approve_locks_guard:
+        lock = _approve_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _approve_locks[key] = lock
+        return lock
 
 
 class ReviewError(Exception):
@@ -58,16 +74,32 @@ class Reviews:
         self.project = project
         self.drafts_dir = project.state_dir / "drafts"
         self.log_path = project.state_dir / "log.jsonl"
+        self._draft_cache: dict[str, tuple[int, int, dict]] = {}
+        self._drafts_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._latest_cache: dict[str, dict] = {}
+        self._log_sig: tuple[int, int] | None = None
+        self._log_lines_cache: list[str] = []
+        self._history_cache: tuple[list[dict], bool] = ([], True)
 
     # Drafts
 
-    def save(self, site: Site, before: str, draft: Draft) -> dict:
+    def save(
+        self,
+        site: Site,
+        before: str,
+        draft: Draft,
+        kind: str = "upgrade",
+        source_path: str = "",
+    ) -> dict:
         code = draft.code.replace("\n", "\r\n") if "\r\n" in before else draft.code
         if before.startswith("\ufeff") and not code.startswith("\ufeff"):
             code = "\ufeff" + code
+        record_path = migrate.script_relpath(source_path or site.path) if kind == "migration" else site.path
         record = {
-            "id": f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{secrets.token_hex(3)}",
-            "path": site.path,
+            "id": f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S-%f}-{secrets.token_hex(3)}",
+            "kind": kind,
+            "path": record_path,
+            "source_path": source_path or site.path,
             "created": _now(),
             "status": READY if draft.passed else FAILED,
             "roles": site.roles,
@@ -87,7 +119,7 @@ class Reviews:
             "source": draft.source,
         }
         record["after_sha256"] = fingerprint(record)
-        with _lock:
+        with _lock, _file_lock(self.log_path.with_suffix(".lock")):
             self._write(record)
             self._log("draft saved", record, by="pqshift", status=record["status"])
         return record
@@ -96,30 +128,75 @@ class Reviews:
         path = self.drafts_dir / f"{draft_id}.json"
         if not re.fullmatch(r"[0-9a-f-]+", draft_id) or not path.is_file():
             raise ReviewError(f"There is no draft {draft_id}.")
-        return json.loads(path.read_text(encoding="utf-8"))
+        with _lock:
+            return json.loads(path.read_text(encoding="utf-8"))
 
     def latest(self, path: str) -> dict | None:
         """Return the newest draft for a source file."""
-        for file in sorted(self.drafts_dir.glob("*.json"), reverse=True):
-            record = json.loads(file.read_text(encoding="utf-8"))
-            if record["path"] == path:
-                return record
-        return None
+        return self.latest_by_path().get(path)
+
+    def _scan_drafts(self) -> list[tuple[str, int, int, Path]]:
+        if not self.drafts_dir.is_dir():
+            return []
+        entries: list[tuple[str, int, int, Path]] = []
+        with os.scandir(self.drafts_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".json") and entry.is_file():
+                    st = entry.stat()
+                    entries.append((entry.name, st.st_mtime_ns, st.st_size, Path(entry.path)))
+        entries.sort(key=lambda item: item[0])
+        return entries
+
+    def _log_stat(self) -> tuple[int, int] | None:
+        try:
+            st = self.log_path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def cache_stamp(self) -> tuple[tuple[tuple[str, int, int], ...], tuple[int, int] | None]:
+        """Lightweight filesystem signature of drafts and log for poll caching."""
+        with _lock:
+            drafts_sig = tuple((name, mtime_ns, size) for name, mtime_ns, size, _ in self._scan_drafts())
+            return drafts_sig, self._log_stat()
+
+    def latest_by_path(self) -> dict[str, dict]:
+        """Return the newest draft for every source file, caching unchanged files by mtime and size."""
+        with _lock:
+            entries = self._scan_drafts()
+            sig = tuple((name, mtime_ns, size) for name, mtime_ns, size, _ in entries)
+            if sig == self._drafts_sig:
+                return dict(self._latest_cache)
+            newest: dict[str, dict] = {}
+            new_cache: dict[str, tuple[int, int, dict]] = {}
+            for name, mtime_ns, size, path in entries:
+                cached = self._draft_cache.get(name)
+                if cached and cached[0] == mtime_ns and cached[1] == size:
+                    record = cached[2]
+                else:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                new_cache[name] = (mtime_ns, size, record)
+                newest[record["path"]] = record
+            self._draft_cache = new_cache
+            self._drafts_sig = sig
+            self._latest_cache = newest
+            return dict(newest)
 
     def approved(self) -> list[dict]:
         """Return the newest draft of each file, where that draft was approved."""
-        newest: dict[str, dict] = {}
-        for file in sorted(self.drafts_dir.glob("*.json")):
-            record = json.loads(file.read_text(encoding="utf-8"))
-            newest[record["path"]] = record
-        return [record for record in newest.values() if record["status"] == APPROVED]
+        return [record for record in self.latest_by_path().values() if record["status"] == APPROVED]
 
     def _write(self, record: dict) -> None:
         self.drafts_dir.mkdir(parents=True, exist_ok=True)
         ignore = self.project.state_dir / ".gitignore"
-        if not ignore.exists():
-            ignore.write_text("*\n")  # drafts stay out of the project's own repository
+        try:
+            with ignore.open("x", encoding="utf-8") as handle:
+                handle.write("*\n")  # drafts stay out of the project's own repository
+        except FileExistsError:
+            pass
         _replace(self.drafts_dir / f"{record['id']}.json", json.dumps(record, indent=2))
+        self._draft_cache.pop(f"{record['id']}.json", None)
+        self._drafts_sig = None
 
     # Decisions
 
@@ -130,40 +207,103 @@ class Reviews:
         source file has changed since then, nothing is written.
         """
         reviewer = _named(reviewer)
-        with _lock:
-            record = self.get(draft_id)
-            if record["status"] != READY:
-                raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
-            if not fingerprint(record) == record["after_sha256"] == seen_sha256:
-                raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
-            self._unchanged(record, "has changed since this draft was written")
+        private_key = signing.load_private_key(reviewer)
+        if self.project.policy.require_signed_approval and private_key is None:
+            raise ReviewError(
+                f"Signed approvals are required, but {reviewer} has no signing key. "
+                f"Run: pqshift keygen --name {reviewer!r}"
+            )
+        with _approval_lock(self.project.state_dir):
+            with _lock:
+                record = self.get(draft_id)
+                if record["status"] != READY:
+                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                if not fingerprint(record) == record["after_sha256"] == seen_sha256:
+                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+                self._unchanged(record, "has changed since this draft was written")
 
-            # Other files may have changed since the draft was tested, so test it again.
-            edits = tuple(Edit(**edit) for edit in record.get("edits", []))
-            findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
-            site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
-            project = self.project.with_tests(record.get("tested", self.project.run_tests))
-            results = checks.run_all(project, site, record["before"], record["after"], edits)
-            record["checks"] = [asdict(check) for check in results]
-            if results[-1].passed is False:
-                record["status"] = FAILED
-                self._write(record)
-                self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
-                raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
-            self._unchanged(record, "changed while the checks ran")
+                phase1_key = (
+                    record["path"],
+                    record.get("kind", "upgrade"),
+                    record.get("source_path", ""),
+                    record["before"],
+                    record.get("tested"),
+                )
+                kind = record.get("kind", "upgrade")
+                source_path = record.get("source_path") or record["path"]
+                edits = () if kind == "migration" else tuple(Edit(**edit) for edit in record.get("edits", []))
+                findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
+                site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
+                project = self.project.with_tests(record.get("tested", self.project.run_tests))
+                before, after = record["before"], record["after"]
 
-            try:
-                for edit in edits:
-                    _replace(_safe_target(self.project.root, edit.path), edit.after)
-                _replace(_safe_target(self.project.root, record["path"]), record["after"])
-            except OSError as error:
-                raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
-            record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
-            self._write(record)
-            self._log("approved and applied", record, by=reviewer)
-        return record
+            # Run checks outside _lock so state reads and rejections are not blocked by slow test suites.
+            if kind == "migration":
+                results = migrate.run_checks(self.project, source_path, after)
+            else:
+                results = checks.run_all(project, site, before, after, edits)
+
+            with _lock:
+                record = self.get(draft_id)
+                if record["status"] != READY:
+                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                current_key = (
+                    record["path"],
+                    record.get("kind", "upgrade"),
+                    record.get("source_path", ""),
+                    record["before"],
+                    record.get("tested"),
+                )
+                if not fingerprint(record) == record["after_sha256"] == seen_sha256 or current_key != phase1_key:
+                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+
+                record["checks"] = [asdict(check) for check in results]
+                if results[-1].passed is False:
+                    record["status"] = FAILED
+                    self._write(record)
+                    self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
+                    raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
+                self._unchanged(record, "changed while the checks ran")
+
+                if kind == "migration":
+                    dest = _safe_target(self.project.state_dir, record["path"])
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    targets = [(dest, record["before"], record["after"])]
+                else:
+                    targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
+                    targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
+                original_record = dict(record)
+                written: list[tuple[Path, str]] = []
+                record_written = False
+                try:
+                    for dest, original, updated in targets:
+                        _replace(dest, updated)
+                        written.append((dest, original))
+                    record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
+                    self._write(record)
+                    record_written = True
+                    self._log("approved and applied", record, by=reviewer, signing_key=private_key)
+                except OSError as error:
+                    for dest, original in reversed(written):
+                        try:
+                            _replace(dest, original)
+                        except OSError:
+                            pass
+                    if record_written:
+                        try:
+                            self._write(original_record)
+                        except OSError:
+                            pass
+                    raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
+                return record
 
     def _unchanged(self, record: dict, problem: str) -> None:
+        if record.get("kind") == "migration":
+            dest = _safe_target(self.project.state_dir, record["path"])
+            current = dest.read_bytes().decode("utf-8") if dest.exists() else ""
+            if current != record["before"]:
+                raise ReviewError(f"{record['path']} {problem}. Draft it again.")
+            return
         for item in (record, *record.get("edits", [])):
             if read_source(self.project, item["path"]) != item["before"]:
                 raise ReviewError(f"{item['path']} {problem}. Draft it again.")
@@ -172,47 +312,94 @@ class Reviews:
         reviewer, reason = _named(reviewer), reason.strip()
         if not reason:
             raise ReviewError("Say why, so the next draft can fix it.")
-        with _lock:
+        private_key = signing.load_private_key(reviewer)
+        with _lock, _file_lock(self.log_path.with_suffix(".lock")):
             record = self.get(draft_id)
             if record["status"] not in (READY, FAILED):
                 raise ReviewError(f"This draft is already {record['status']}.")
             record |= {"status": REJECTED, "decided": _now(), "reviewer": reviewer, "reason": reason}
             self._write(record)
-            self._log("rejected", record, by=reviewer, reason=reason)
+            self._log("rejected", record, by=reviewer, reason=reason, signing_key=private_key)
         return record
 
     # Log. Each line holds the hash of the line before it, so an edit breaks the chain.
 
-    def _log(self, event: str, record: dict, by: str, **extra) -> None:
-        lines = self._log_lines()
-        entry = {
-            "time": _now(), "event": event, "by": by, "path": record["path"], "draft": record["id"],
-            "before_sha256": digest(record["before"]), "after_sha256": record["after_sha256"],
-            **extra, "previous": digest(lines[-1]) if lines else "",
-        }
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8", newline="\n") as file:
-            file.write(json.dumps(entry, sort_keys=True) + "\n")
+    def _log(self, event: str, record: dict, by: str, signing_key=None, **extra) -> None:
+        if {"signature", "public_key", "sig_alg"} & set(extra):
+            raise ReviewError("Reserved signature field in log entry.")
+        with _lock, _file_lock(self.log_path.with_suffix(".lock")):
+            lines = self._log_lines()
+            entry = {
+                "time": _now(), "event": event, "by": by, "path": record["path"], "draft": record["id"],
+                "before_sha256": digest(record["before"]), "after_sha256": record["after_sha256"],
+                **extra, "previous": digest(lines[-1]) if lines else "",
+            }
+            if signing_key is not None:
+                entry = signing.sign_entry(entry, signing_key)
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8", newline="\n") as file:
+                file.write(json.dumps(entry, sort_keys=True, allow_nan=False) + "\n")
+            self._log_sig = None
 
-    def _log_lines(self) -> list[str]:
-        return self.log_path.read_text(encoding="utf-8").splitlines() if self.log_path.exists() else []
-
-    def history(self) -> tuple[list[dict], bool]:
-        """Return log entries, oldest first, and whether the chain is unbroken."""
+    def _refresh_log_cache(self) -> None:
+        sig = self._log_stat()
+        if sig is None:
+            self._log_sig = None
+            self._log_lines_cache = []
+            self._history_cache = ([], True)
+            return
+        if sig == self._log_sig:
+            return
+        lines = self.log_path.read_text(encoding="utf-8").splitlines()
         previous, entries, intact = "", [], True
-        for line in self._log_lines():
-            entry = json.loads(line)
-            intact = intact and entry["previous"] == previous
+        for line in lines:
+            try:
+                entry = _strict_json_loads(line)
+                if not isinstance(entry, dict) or "previous" not in entry:
+                    intact = False
+                    continue
+            except ValueError:
+                intact = False
+                continue
+            sig_status = signing.verify_entry(entry)
+            entry["signature_status"] = sig_status
+            intact = intact and entry["previous"] == previous and sig_status != signing.INVALID
             previous = digest(line)
             entries.append(entry)
-        return entries, intact
+        self._log_sig = sig
+        self._log_lines_cache = lines
+        self._history_cache = (entries, intact)
+
+    def _log_lines(self) -> list[str]:
+        with _lock:
+            self._refresh_log_cache()
+            return list(self._log_lines_cache)
+
+    def history(self) -> tuple[list[dict], bool]:
+        """Return log entries, oldest first, and whether the chain and signatures are intact."""
+        with _lock:
+            self._refresh_log_cache()
+            entries, intact = self._history_cache
+            return list(entries), intact
+
+
+def _strict_json_loads(line: str):
+    def no_dups(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    return json.loads(line, object_pairs_hook=no_dups)
 
 
 def _named(reviewer: str) -> str:
-    reviewer = reviewer.strip()
-    if not reviewer:
-        raise ReviewError("Enter the reviewer's name.")
-    return reviewer
+    try:
+        return signing.normalize_name(reviewer)
+    except signing.SigningError as error:
+        raise ReviewError(str(error)) from None
 
 
 def _safe_target(root: Path, rel: str) -> Path:
@@ -230,6 +417,58 @@ def _replace(path, text: str) -> None:
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
     temporary.write_bytes(text.encode("utf-8"))
     os.replace(temporary, path)
+
+
+@contextmanager
+def _file_lock(lock_path: Path):
+    """Serialize log appends across processes on Windows and POSIX."""
+    held = getattr(_held_file_locks, "paths", None)
+    if held is None:
+        held = {}
+        _held_file_locks.paths = held
+    key = str(lock_path.resolve())
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        fd = handle.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    retryable = error.errno in (errno.EACCES, errno.EDEADLK) or getattr(error, "winerror", None) == 33
+                    if not retryable or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.005)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held[key] -= 1
+                handle.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held[key] -= 1
+                fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def diff(record: dict) -> str:

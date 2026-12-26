@@ -5,12 +5,13 @@ import secrets
 import signal
 import threading
 import webbrowser
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import ai as ai_mod, antigravity, plan, ranking, review, target
+from pqshift import ai as ai_mod, antigravity, milestones, plan, ranking, review, target
 from pqshift.workspace import ERRORS, Workspace
 
 WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
@@ -19,7 +20,10 @@ WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
 def _host_name(raw: str) -> str:
     if not raw:
         return ""
-    parsed = urlsplit(f"//{raw.strip()}")
+    try:
+        parsed = urlsplit(f"//{raw.strip()}")
+    except ValueError:
+        return ""
     return (parsed.hostname or "").lower()
 
 
@@ -66,7 +70,10 @@ def create_app(
         "error": "",
     }
     active_login: dict[str, object] = {"session": None, "cancelled": False}
+    active_setup: dict[str, bool] = {"cancelled": False}
     ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
+    state_cache: dict[str, object] = {"key": None, "body": None}
+    approvals: dict[str, int] = {"count": 0}
     lock = threading.RLock()
 
     def current_ai(refresh: bool = False) -> dict:
@@ -106,10 +113,12 @@ def create_app(
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is already running.")
-            if ai_setup["running"] or ai_login["running"]:
-                raise review.ReviewError("Antigravity setup or sign-in is in progress. Finish that first, then open a project.")
+            if ai_setup["running"] or ai_login["running"] or ai_triage["running"]:
+                raise review.ReviewError("Antigravity setup, sign-in, or triage is in progress. Finish that first, then open a project.")
             if any(job["running"] for job in jobs.values()):
                 raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
+            if approvals["count"] > 0:
+                raise review.ReviewError("An approval is in progress. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
         threading.Thread(target=_open, args=(link,), daemon=True).start()
 
@@ -168,16 +177,18 @@ def create_app(
 
     @app.get("/")
     def page():
-        sample = str(target.SAMPLE) if target.SAMPLE.is_dir() else ""
         ws_dir = os.environ.get("PQSHIFT_WORKSPACE_ROOT", "").strip() or "/workspace"
         ws_path = Path(ws_dir)
+        in_docker = target.in_docker()
         workspace = ws_dir if ws_path.is_dir() and ws_path.resolve() != target.SAMPLE.resolve() else ""
+        hide_sample = in_docker and bool(workspace) and (ws_path / "bank" / "kyc.py").is_file()
+        sample = str(target.SAMPLE) if target.SAMPLE.is_dir() and not hide_sample else ""
         return render_template(
             "index.html",
             token=app.config["TOKEN"],
             sample=sample,
             workspace=workspace,
-            in_docker=target.in_docker(),
+            in_docker=in_docker,
         )
 
     @app.get("/favicon.ico")
@@ -197,24 +208,69 @@ def create_app(
         if now is None:
             return jsonify(
                 project=None, opening=opening_snap, ai=ai_info, ai_setup=setup_snap, ai_login=login_snap,
-                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True,
+                ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True, milestones=None,
             )
         with now._lock:
-            items, listed = [], set()
-            ranked = now.ranked
-            for item in ranked:
-                listed.add(item.site.path)
-                items.append(_item(now, item, now.reviews.latest(item.site.path)))
-            for record in now.reviews.approved():
-                if record["path"] not in listed:
-                    items.append(_clean_item(now, record))
-            entries, intact = now.reviews.history()
-            return jsonify(
-                project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
-                ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
-                can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
-                log=entries[::-1], log_intact=intact, jobs=jobs_snap,
+            cache_key = (
+                id(now),
+                date.today().isoformat(),
+                now.project.milestones,
+                now.project.policy.migration_years,
+                now.reviews.cache_stamp(),
+                tuple((s.path, s.legacy_only, s.step, s.review_note, s.action, s.draftable, s.reason, len(s.findings), tuple(s.algorithms)) for s in now.report.sites),
+                (len(now.report.waiting), len(now.report.leave), len(now.report.done), len(now.report.other)),
+                tuple(sorted(now.project.assets.keys())),
+                tuple(sorted((k, v.data, v.sensitivity, v.protect_years, v.exposure, v.stored, v.owner, v.source) for k, v in now.project.guesses.items())),
+                now.note,
+                bool(now.ask),
+                now.project.run_tests,
+                tuple(sorted(ai_info.items())),
+                tuple(sorted(opening_snap.items())),
+                tuple((k, tuple(sorted(v.items()))) for k, v in sorted(jobs_snap.items())),
+                tuple(sorted(setup_snap.items())),
+                tuple(sorted(login_snap.items())),
+                tuple(sorted(triage_snap.items())),
             )
+            with lock:
+                if state_cache["key"] == cache_key and state_cache["body"] is not None:
+                    return app.response_class(state_cache["body"], mimetype="application/json")
+            project = now.project
+            ranked = now.ranked
+            headline = plan.headline(ranked, now.report)
+            aside = _aside(now)
+            note = now.note
+            can_draft = bool(now.ask)
+            project_name = now.project.name
+            run_tests = now.project.run_tests
+            reviews = now.reviews
+            ranked_items = [(item, _item(now, item, None)) for item in ranked]
+
+        latest_map = reviews.latest_by_path()
+        items, listed = [], set()
+        for item, view in ranked_items:
+            listed.add(item.site.path)
+            view["draft"] = _draft_view(latest_map.get(item.site.path))
+            items.append(view)
+        for record in latest_map.values():
+            if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
+                items.append(_clean_item(now, record))
+        approved_paths = {
+            path
+            for path, rec in latest_map.items()
+            if rec["status"] == review.APPROVED and rec.get("kind", "upgrade") != "migration"
+        }
+        ms = milestones.evaluate(project, ranked, approved_paths=approved_paths)
+        entries, intact = reviews.history()
+        resp = jsonify(
+            project=project_name, headline=headline, note=note, opening=opening_snap,
+            ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
+            can_draft=can_draft, run_tests=run_tests, items=items, aside=aside,
+            log=entries[::-1], log_intact=intact, jobs=jobs_snap, milestones=ms,
+        )
+        with lock:
+            state_cache["key"] = cache_key
+            state_cache["body"] = resp.get_data()
+        return resp
 
     @app.get("/api/jobs")
     def job_list():
@@ -235,7 +291,7 @@ def create_app(
 
     @app.post("/api/ai/setup")
     def ai_setup_start():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         force = body.get("force", False)
         if type(force) is not bool:
             abort(400, "force must be true or false.")
@@ -244,6 +300,7 @@ def create_app(
                 raise review.ReviewError("Antigravity setup or sign-in is already in progress.")
             if opening["running"]:
                 raise review.ReviewError("A scan is running. Wait for it to finish.")
+            active_setup["cancelled"] = False
             ai_setup.update(running=True, phase="downloading", message="Checking Antigravity CLI...", error="")
             snap = dict(ai_setup)
         threading.Thread(target=_run_setup, args=(force,), daemon=True).start()
@@ -252,6 +309,8 @@ def create_app(
     def _run_setup(force: bool) -> None:
         def report_progress(message: str) -> None:
             with lock:
+                if active_setup["cancelled"]:
+                    return
                 ai_setup["message"] = message
                 low = message.lower()
                 if "verifying" in low:
@@ -260,30 +319,41 @@ def create_app(
                     ai_setup["phase"] = "extracting"
 
         try:
-            antigravity.install(progress=report_progress, force=force)
+            antigravity.install(progress=report_progress, force=force, cancel_check=lambda: active_setup["cancelled"])
+            if active_setup["cancelled"]:
+                return
             st = antigravity.probe()
             with lock:
+                if active_setup["cancelled"]:
+                    return
                 ai_cached["status"] = st
                 now = spaces.get("now")
             if now is not None:
                 now.bind_ai(st)
             with lock:
-                ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
+                if not active_setup["cancelled"]:
+                    ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
         except ERRORS as error:
             with lock:
-                ai_setup.update(running=False, phase="error", message=str(error), error=str(error))
+                if active_setup["cancelled"]:
+                    ai_setup.update(running=False, phase="cancelled", message="", error="")
+                else:
+                    ai_setup.update(running=False, phase="error", message=str(error), error=str(error))
         except Exception:
             app.logger.exception("Antigravity setup failed")
             with lock:
-                ai_setup.update(
-                    running=False, phase="error",
-                    message="Antigravity setup failed. Check the terminal for details.",
-                    error="Antigravity setup failed. Check the terminal for details.",
-                )
+                if active_setup["cancelled"]:
+                    ai_setup.update(running=False, phase="cancelled", message="", error="")
+                else:
+                    ai_setup.update(
+                        running=False, phase="error",
+                        message="Antigravity setup failed. Check the terminal for details.",
+                        error="Antigravity setup failed. Check the terminal for details.",
+                    )
 
     @app.post("/api/ai/login")
     def ai_login_start():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         no_browser = body.get("no_browser")
         auto_install = body.get("auto_install", True)
         if no_browser is not None and type(no_browser) is not bool:
@@ -349,7 +419,10 @@ def create_app(
                 with lock:
                     ai_login.update(phase="installing", message="Downloading Antigravity CLI...")
                     ai_setup.update(running=True, phase="downloading", message="Downloading Antigravity CLI...", error="")
-                exe = str(antigravity.install(progress=report_install, cancel_check=lambda: bool(active_login["cancelled"])))
+                exe = str(antigravity.install(
+                    progress=report_install,
+                    cancel_check=lambda: bool(active_login["cancelled"] or ai_login.get("login_id") != login_id),
+                ))
                 with lock:
                     ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
             if active_login["cancelled"]:
@@ -392,12 +465,14 @@ def create_app(
                         now.triage_ai()
                     except ERRORS as err:
                         with lock:
-                            ai_triage["error"] = str(err)
+                            if spaces.get("now") is now:
+                                ai_triage["error"] = str(err)
                     except Exception:
                         app.logger.exception("Post-login triage failed")
                     finally:
                         with lock:
-                            ai_triage["running"] = False
+                            if spaces.get("now") is now:
+                                ai_triage["running"] = False
 
                 threading.Thread(target=_run_triage, daemon=True).start()
         except ERRORS as error:
@@ -435,7 +510,7 @@ def create_app(
     @app.post("/api/ai/login/code")
     def ai_login_code():
         code = _field("code")
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         req_id = body.get("login_id", "")
         if req_id and not isinstance(req_id, str):
             abort(400, "login_id must be a string.")
@@ -451,7 +526,7 @@ def create_app(
 
     @app.post("/api/ai/login/cancel")
     def ai_login_cancel():
-        body = request.get_json(silent=True) or {}
+        body = _json_body()
         req_id = body.get("login_id", "")
         if req_id and not isinstance(req_id, str):
             abort(400, "login_id must be a string.")
@@ -459,9 +534,10 @@ def create_app(
             if req_id and ai_login["login_id"] and req_id != ai_login["login_id"]:
                 raise review.ReviewError("No matching Google sign-in session is active.")
             active_login["cancelled"] = True
+            active_setup["cancelled"] = True
             session = active_login.get("session")
             active_login["session"] = None
-            ai_setup.update(running=False, error="")
+            ai_setup.update(running=False, phase="cancelled" if ai_setup["running"] else ai_setup["phase"], message="", error="")
             ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="Google sign-in cancelled.")
             snap = dict(ai_login)
         if session is not None:
@@ -485,7 +561,7 @@ def create_app(
     @app.post("/api/draft")
     def draft():
         path = _field("path")
-        allow = (request.get_json(silent=True) or {}).get("run_tests")
+        allow = _json_body().get("run_tests")
         if allow is not None and type(allow) is not bool:
             abort(400, "run_tests must be true or false.")
         now = space()
@@ -524,7 +600,17 @@ def create_app(
 
     @app.post("/api/approve")
     def approve():
-        space().approve(_field("draft"), _field("reviewer"), _field("sha256"))
+        draft_id, reviewer, sha256 = _field("draft"), _field("reviewer"), _field("sha256")
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
+            now = space()
+            approvals["count"] += 1
+        try:
+            now.approve(draft_id, reviewer, sha256)
+        finally:
+            with lock:
+                approvals["count"] -= 1
         return jsonify(ok=True)
 
     @app.post("/api/reject")
@@ -535,8 +621,17 @@ def create_app(
     return app
 
 
+def _json_body() -> dict:
+    raw = request.get_json(silent=True)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        abort(400, "JSON body must be an object.")
+    return raw
+
+
 def _field(name: str) -> str:
-    value = (request.get_json(silent=True) or {}).get(name)
+    value = _json_body().get(name)
     if not isinstance(value, str):
         abort(400, f"Missing {name}.")
     return value
@@ -556,9 +651,11 @@ def _draft_view(record: dict | None) -> dict | None:
 
 def _item(space: Workspace, item: ranking.Ranked, latest: dict | None) -> dict:
     site, asset = item.site, item.asset
+    display_step = f"{site.review_note}. {site.step}" if site.review_note else site.step
     return {
         "path": site.path, "score": item.score, "band": "Upgraded" if site.legacy_only else item.band,
-        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": site.step, "action": site.action,
+        "data": asset.data, "owner": asset.owner, "algorithms": site.algorithms, "step": display_step,
+        "review_note": site.review_note, "action": site.action,
         "draftable": site.draftable, "upgraded": site.legacy_only, "tests": space.test_command(site.path) if site.draftable else "",
         "parts": [vars(part) for part in item.parts],
         "findings": [{"file": f.file, "line": f.line, "message": f.message, "snippet": f.snippet} for f in site.findings[:40]],

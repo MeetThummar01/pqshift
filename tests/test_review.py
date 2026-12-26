@@ -217,3 +217,276 @@ def test_docker_host_headers_workspace_confinement_and_home_isolation(tmp_path, 
     # review._safe_target rejects traversal outside project root
     with pytest.raises(review.ReviewError, match="outside the project"):
         review._safe_target(project.root, "../outside.py")
+
+
+def test_web_api_rejects_non_object_json_and_malformed_host(project):
+    app = web.create_app(project)
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.get("/api/state", headers={"Host": "evil:bad:port"}).status_code == 403
+    for path in ("/api/open", "/api/draft", "/api/ai/setup", "/api/ai/login", "/api/ai/login/cancel"):
+        res = client.post(path, data="[]", content_type="application/json", headers=headers)
+        assert res.status_code == 400
+
+
+def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypatch):
+    tested = project.with_tests(False)
+    (project.root / "pyproject.toml").write_bytes(b"[project]\nname = 'x'\n")
+    site = scanner.scan(tested)[0]
+    draft = drafter.Draft(
+        PQC_VAULT,
+        "Moved to ML-KEM.",
+        [],
+        [],
+        [checks.Check("ok", True, "ok")],
+        1,
+        "test",
+        edits=(checks.Edit("pyproject.toml", "[project]\nname = 'x'\n", "[project]\nname = 'x'\ndependencies = ['cryptography>=51']\n"),),
+    )
+    reviews = review.Reviews(tested)
+    record = reviews.save(site, RSA_VAULT, draft)
+    orig_replace = review._replace
+    calls = {"n": 0}
+
+    def fail_second(path, text):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return orig_replace(path, text)
+
+    monkeypatch.setattr(review, "_replace", fail_second)
+    with pytest.raises(review.ReviewError, match="Could not write changes"):
+        reviews.approve(record["id"], "Priya", record["after_sha256"])
+    assert (project.root / "pyproject.toml").read_text() == "[project]\nname = 'x'\n"
+    assert current(project) == RSA_VAULT
+
+    # Malformed line in log.jsonl marks intact=False instead of crashing
+    reviews.log_path.write_text("not-json\n", encoding="utf-8")
+    entries, intact = reviews.history()
+    assert entries == [] and intact is False
+
+
+def test_state_cache_matches_uncached_bytes_and_invalidates_on_draft_or_log_change(project):
+    site = scanner.scan(project)[0]
+    reviews = review.Reviews(project)
+    draft = drafter.Draft(PQC_VAULT, "Initial summary", [], [], [checks.Check("ok", True, "ok")], 1, "test")
+    record = reviews.save(site, RSA_VAULT, draft)
+
+    # Create additional draft files and verify cached poll matches an uncached app instance byte-for-byte.
+    for idx in range(50):
+        extra = dict(record, id=f"20260101-000000-{idx:06d}-abc{idx:03x}", path=f"app/extra_{idx % 5}.py")
+        (reviews.drafts_dir / f"{extra['id']}.json").write_text(json.dumps(extra), encoding="utf-8")
+
+    def open_client():
+        app = web.create_app(str(project.root), ai="off")
+        app.config["OPEN"](str(project.root))
+        c = app.test_client()
+        for _ in range(200):
+            if c.get("/api/state").get_json()["project"] is not None:
+                return app, c
+            time.sleep(0.05)
+        pytest.fail("project did not finish opening")
+
+    app, client = open_client()
+    first = client.get("/api/state").get_data()
+    second = client.get("/api/state").get_data()
+    assert first == second
+
+    _, fresh_client = open_client()
+    assert fresh_client.get("/api/state").get_data() == second
+
+    # Changing an existing draft file on disk must be visible on the very next poll.
+    draft_file = reviews.drafts_dir / f"{record['id']}.json"
+    updated = json.loads(draft_file.read_text(encoding="utf-8"))
+    updated["summary"] = "Updated summary after edit"
+    draft_file.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+    third = client.get("/api/state")
+    assert third.get_json()["items"][0]["draft"]["summary"] == "Updated summary after edit"
+
+    # Rejecting a draft updates both the draft and log on the very next poll.
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.post("/api/reject", json={"draft": record["id"], "reviewer": "Priya", "reason": "Needs work"}, headers=headers).status_code == 200
+    fourth = client.get("/api/state").get_json()
+    assert fourth["items"][0]["draft"]["status"] == "rejected"
+    assert fourth["log"][0]["event"] == "rejected"
+
+    # Removing the draft file invalidates the cache on the next poll.
+    draft_file.unlink()
+    fifth = client.get("/api/state").get_json()
+    assert fifth["items"][0]["draft"] is None
+
+
+def test_api_state_does_not_block_while_approve_runs_slow_tests(project, monkeypatch):
+    import threading
+
+    tested = project.with_tests(True)
+    site = scanner.scan(tested)[0]
+    draft = drafter.write_draft(tested, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    record = review.Reviews(tested).save(site, RSA_VAULT, draft)
+
+    app = web.create_app(str(tested.root), ai="off", run_tests=True)
+    app.config["OPEN"](str(tested.root))
+    client = app.test_client()
+    for _ in range(200):
+        if client.get("/api/state").get_json()["project"] is not None:
+            break
+        time.sleep(0.05)
+
+    entered, release = threading.Event(), threading.Event()
+    orig_check_tests = checks.check_tests
+
+    def slow_check_tests(copy, folder, command):
+        entered.set()
+        release.wait(timeout=3.0)
+        return orig_check_tests(copy, folder, command)
+
+    monkeypatch.setattr(checks, "check_tests", slow_check_tests)
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    approve_res = {}
+
+    def do_approve():
+        resp = app.test_client().post(
+            "/api/approve",
+            json={"draft": record["id"], "reviewer": "Priya", "sha256": record["after_sha256"]},
+            headers=headers,
+        )
+        approve_res["status"] = resp.status_code
+
+    t = threading.Thread(target=do_approve)
+    t.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        t0 = time.monotonic()
+        state_resp = client.get("/api/state")
+        elapsed = time.monotonic() - t0
+        assert state_resp.status_code == 200
+        assert elapsed < 1.0, f"/api/state blocked for {elapsed:.2f}s during approval"
+
+        # Opening another project while an approval is in flight is rejected.
+        open_resp = client.post("/api/open", json={"target": str(tested.root)}, headers=headers)
+        assert open_resp.status_code == 409
+    finally:
+        release.set()
+        t.join(timeout=10.0)
+
+    assert approve_res.get("status") == 200
+    assert client.get("/api/state").get_json()["items"][0]["upgraded"] is True
+
+
+def test_concurrent_reject_during_approve_tests_is_not_overwritten(project, monkeypatch):
+    import threading
+
+    tested = project.with_tests(True)
+    site = scanner.scan(tested)[0]
+    draft = drafter.write_draft(tested, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    reviews = review.Reviews(tested)
+    record = reviews.save(site, RSA_VAULT, draft)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def failing_slow_tests(copy, folder, command):
+        entered.set()
+        release.wait(timeout=5.0)
+        return checks.Check(review.TESTS, False, "simulated failure")
+
+    monkeypatch.setattr(checks, "check_tests", failing_slow_tests)
+    err = {}
+
+    def do_approve():
+        try:
+            reviews.approve(record["id"], "Priya", record["after_sha256"])
+        except review.ReviewError as exc:
+            err["msg"] = str(exc)
+
+    t = threading.Thread(target=do_approve)
+    t.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        reviews.reject(record["id"], "Priya", "Wrong info string")
+    finally:
+        release.set()
+        t.join(timeout=10.0)
+
+    assert "rejected" in err.get("msg", "")
+    final = reviews.get(record["id"])
+    assert final["status"] == review.REJECTED
+    assert final["reason"] == "Wrong info string"
+    assert current(tested) == RSA_VAULT
+
+
+def test_different_projects_approve_independently(tmp_path, monkeypatch):
+    import threading
+    from conftest import SETTINGS, VAULT_TEST
+
+    def make_proj(name):
+        root = tmp_path / name
+        (root / "app").mkdir(parents=True)
+        (root / "app/__init__.py").touch()
+        (root / "app/vault.py").write_bytes(RSA_VAULT.encode())
+        (root / "test_vault.py").write_text(VAULT_TEST)
+        (root / "pytest.ini").write_text("[pytest]\npythonpath = .\n")
+        (root / "pqshift.toml").write_text(SETTINGS)
+        proj = config.load(root).with_tests(True)
+        site = scanner.scan(proj)[0]
+        draft = drafter.write_draft(proj, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+        rev = review.Reviews(proj)
+        rec = rev.save(site, RSA_VAULT, draft)
+        return proj, rev, rec
+
+    _, rev_a, rec_a = make_proj("a")
+    _, rev_b, rec_b = make_proj("b")
+
+    a_entered, a_release = threading.Event(), threading.Event()
+    orig_check_tests = checks.check_tests
+
+    def slow_a(copy, folder, command):
+        if "test_a" in str(copy) or (copy / "app/vault.py").exists() and not a_entered.is_set():
+            a_entered.set()
+            a_release.wait(timeout=5.0)
+        return orig_check_tests(copy, folder, command)
+
+    monkeypatch.setattr(checks, "check_tests", slow_a)
+    t = threading.Thread(target=lambda: rev_a.approve(rec_a["id"], "Priya", rec_a["after_sha256"]))
+    t.start()
+    try:
+        assert a_entered.wait(timeout=5.0)
+        t0 = time.monotonic()
+        rev_b.approve(rec_b["id"], "Priya", rec_b["after_sha256"])
+        assert time.monotonic() - t0 < 5.0
+    finally:
+        a_release.set()
+        t.join(timeout=10.0)
+
+    assert rev_a.get(rec_a["id"])["status"] == review.APPROVED
+    assert rev_b.get(rec_b["id"])["status"] == review.APPROVED
+
+
+def _concurrent_save_worker(root_str: str, worker_id: int, count: int) -> None:
+    from pqshift import config as cfg, drafter as dr, review as rev_mod
+    from pqshift.scanner import Site
+
+    project = cfg.load(Path(root_str))
+    reviews = rev_mod.Reviews(project)
+    site = Site(f"app/f{worker_id}.py", [], ["RSA"], ["encryption"])
+    draft = dr.Draft("x = 1\n", "ok", [], [], [], 1, "test")
+    for _ in range(count):
+        reviews.save(site, "x = 0\n", draft)
+
+
+def test_concurrent_processes_keep_log_chain_intact(tmp_path):
+    import multiprocessing
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "pqshift.toml").write_text('[project]\nsource = ["app"]\n', encoding="utf-8")
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_concurrent_save_worker, args=(str(tmp_path), idx, 15)) for idx in range(4)]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+
+    reviews = review.Reviews(config.load(tmp_path))
+    entries, intact = reviews.history()
+    assert len(entries) == 60
+    assert intact is True

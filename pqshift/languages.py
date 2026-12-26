@@ -137,7 +137,7 @@ OpenSSL 3.5+ has both in the EVP API:
   EVP_PKEY_decapsulate_init(ctx, NULL); EVP_PKEY_decapsulate(ctx, secret, &secretlen, ct, ctlen);
   ML-DSA signs whole messages: EVP_DigestSignInit_ex(mctx, NULL, NULL, NULL, NULL, key, NULL), then EVP_DigestSign.
 Check every return value, free everything you allocate, and clear shared secrets with OPENSSL_cleanse.""",
-    r"^(?!\s*(?:static|return|else|if|for|while|switch)\b)[\w:<>*&~ ]+?\b([\w:~]+)\s*\([^;{}]*$",
+    r"^(?!\s*(?:static|return|else|if|for|while|switch)\b)[\w:<>*&~ ]+?\b([\w:~]+)\s*\([^;{}]*(?:$|\)\s*\{)",
     r"\b(?:system|popen|exec[lv]\w*|strcpy|strcat|sprintf|gets)\s*\(",
 )
 CONFIG = Language(
@@ -152,7 +152,7 @@ Ubuntu 26.04. Keep the same variant (slim, alpine) when it exists.
 bind line. Keep a classical group in the list so older clients can still connect.
 - Terraform and cloud key services: AWS KMS has ML_DSA_65 key specs. A new key has a new id, so never edit a live key in place.
 Keep everything else byte for byte.""",
-    risky=r"^\s*(?:RUN|ADD|COPY|CMD|ENTRYPOINT|USER)\b.*|\bcurl\b.*|\bwget\b.*|\"(?:pre|post)\w+\"\s*:.*",
+    risky=r"^\s*(?:RUN|ADD|COPY|CMD|ENTRYPOINT|USER|ENV|ONBUILD|SHELL|HEALTHCHECK)\b.*|\bcurl\b.*|\bwget\b.*|\"(?:(?:pre|post)\w+|install|prepare)\"\s*:.*",
 )
 
 BY_SUFFIX = {
