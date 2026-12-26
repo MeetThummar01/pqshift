@@ -299,15 +299,33 @@ def _extra(path: str, text: str) -> list[Finding]:
     return found
 
 
+def _clean_code_lines(path: str, text: str) -> list[str] | None:
+    """Return block-comment-stripped lines for recognized source files so line numbers stay aligned."""
+    if languages.of(path) is None:
+        return None
+    return _strip_block_comments(text).splitlines()
+
+
+def _in_comment_line(clean_lines: list[str] | None, line_number: int) -> bool:
+    if clean_lines is None or not 0 < line_number <= len(clean_lines):
+        return False
+    line = clean_lines[line_number - 1]
+    return not line.strip() or bool(rules.COMMENT.match(line))
+
+
 def findings_in(root: Path, path: str) -> list[Finding]:
     """Scan one file. Used to check a draft without scanning the whole project again."""
     text = (root / path).read_bytes().decode("utf-8", errors="replace")
-    return _combine([f for f in run_qscan(root, (path,)) if _ours(f)], _extra(path, text), text)
+    clean_lines = _clean_code_lines(path, text)
+    return _combine([f for f in run_qscan(root, (path,)) if _ours(f, clean_lines)], _extra(path, text), text)
 
 
-def _ours(finding: Finding) -> bool:
+def _ours(finding: Finding, clean_lines: list[str] | None = None) -> bool:
     return not (
-        rules.mistaken(finding.rule, finding.snippet) or rules.OTHER_PROBLEMS.match(finding.rule) or finding.rule == "dep-vulnerable"
+        rules.mistaken(finding.rule, finding.snippet)
+        or _in_comment_line(clean_lines, finding.line)
+        or rules.OTHER_PROBLEMS.match(finding.rule)
+        or finding.rule == "dep-vulnerable"
     )
 
 
@@ -335,6 +353,7 @@ def survey(project: Project, progress: Callable[[str], None] = lambda message: N
         raw = first_pass.result()
     report = Report()
     by_file: dict[str, list[Finding]] = {}
+    clean_cache: dict[str, list[str] | None] = {}
     for finding in raw:
         if rules.mistaken(finding.rule, finding.snippet):
             continue
@@ -344,6 +363,13 @@ def survey(project: Project, progress: Callable[[str], None] = lambda message: N
             if rules.is_live(finding.file):
                 report.other.append(finding)
         else:
+            if finding.file not in clean_cache:
+                try:
+                    clean_cache[finding.file] = _clean_code_lines(finding.file, _text(project.root, finding.file))
+                except OSError:
+                    clean_cache[finding.file] = None
+            if _in_comment_line(clean_cache[finding.file], finding.line):
+                continue
             by_file.setdefault(finding.file, []).append(finding)
 
     for item in reads:
