@@ -6,10 +6,10 @@ import os
 import sys
 from pathlib import Path
 
-from pqshift import antigravity, plan, review, target
+from pqshift import antigravity, plan, review, signing, target
 from pqshift.workspace import ERRORS, Workspace
 
-COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login")
+COMMANDS = ("web", "scan", "plan", "draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login", "keygen")
 AI = ["auto", "antigravity", "agy", "api", "claude-code", "off"]
 
 
@@ -96,6 +96,8 @@ def _parser() -> argparse.ArgumentParser:
     setup_cmd.add_argument("--force", action="store_true", help="re-download even if already installed")
     sign_in = commands.add_parser("login", help="sign in with your Google Account via Antigravity", description="Sign in with your Google Account via Antigravity.")
     sign_in.add_argument("--no-browser", action="store_true", help="use terminal link-and-code flow instead of opening a browser")
+    keygen_cmd = commands.add_parser("keygen", help="create an ML-DSA-65 signing key for a reviewer", description="Create an ML-DSA-65 signing key for a reviewer.")
+    keygen_cmd.add_argument("--name", required=True, help="reviewer's full name")
     return parser
 
 
@@ -112,6 +114,11 @@ def _run(args) -> int:
         no_browser = True if args.no_browser else None
         st = antigravity.login(no_browser=no_browser, progress=_say)
         print(f"Signed in with Antigravity ({st.account})." if st.account else "Signed in with Antigravity.")
+        return 0
+    if args.command == "keygen":
+        path, fingerprint = signing.generate_key(args.name)
+        print(f"Saved ML-DSA-65 key to {path}")
+        print(f"Public key fingerprint: {fingerprint}")
         return 0
     if args.command == "web":
         from pqshift.web.app import serve
@@ -149,8 +156,10 @@ def _run(args) -> int:
         print("Rejected. The next draft will be told why.")
         return 0
     entries, intact = reviews.history()
+    sig_labels = {"valid": "signed:valid", "invalid": "signed:INVALID", "unsigned": "unsigned"}
     for entry in entries:
-        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  {entry['draft']}")
+        marker = sig_labels.get(entry.get("signature_status", "unsigned"), "unsigned")
+        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  [{marker}]  {entry['draft']}")
     print("The log is intact." if intact else "WARNING: someone has edited the log.")
     return 0 if intact else 1
 

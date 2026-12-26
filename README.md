@@ -52,6 +52,7 @@ The same workflow runs in a terminal:
 ```
 uv run pqshift setup
 uv run pqshift login
+uv run pqshift keygen --name "Your name"
 uv run pqshift scan <target>
 uv run pqshift plan <target> -o plan.md
 uv run pqshift draft <target> --top 3 --run-tests
@@ -89,7 +90,7 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 5. A clean rescan of the file outside legacy helpers.
 6. The project's own tests on a temporary copy, off by default unless you pass `--run-tests` or tick the box in the web UI.
 
-**The approval.** Approval verifies that neither the draft nor the source file changed after review, re-runs the checks, writes atomically, and appends to a hash-chained `log.jsonl`.
+**The approval.** Approval verifies that neither the draft nor the source file changed after review, re-runs the checks, writes atomically, and appends to a hash-chained `log.jsonl`. If you create an ML-DSA-65 reviewer key with `pqshift keygen --name "Your name"` (saved under `$PQSHIFT_HOME/reviewers/` with `0600` permissions on POSIX), approvals and rejections also carry the public key and an ML-DSA-65 signature over the entry's canonical JSON. Set `require_signed_approval = true` under `[policy]` in `pqshift.toml` to reject unsigned approvals.
 
 ## Limits to know before running on real bank code
 
@@ -97,7 +98,7 @@ You can override guesses in `pqshift.toml`. Undescribed files without filename c
 - **Single-file drafting.** pqshift edits one source file plus build files per draft. Coupled files that share typed classical keys across modules still need coordinated changes noted in `before_release`.
 - **Checks are not a sandbox.** Enabling `--run-tests` runs the target project's test suite and AI-written code on your machine. Run untrusted repositories inside an isolated VM or container.
 - **Code goes to your AI provider.** Target files and related project files are sent to Google Antigravity or Anthropic unless you pass `--ai off`.
-- **Reviewer names are unverified.** Anyone at the keyboard can enter any name, and anyone with disk write access can rewrite `log.jsonl`.
+- **Approval signatures and log limits.** Without a key, anyone at the keyboard can enter any reviewer name. With an ML-DSA-65 key, a signature shows that the holder of the key approved, not who the person is, and deleting the last log entries is not detected unless the latest log hash is published somewhere else.
 
 ## Run the tests
 

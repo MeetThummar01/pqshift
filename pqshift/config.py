@@ -39,6 +39,7 @@ class Policy:
     signatures: str = "ML-DSA-65"
     quantum_year: int = 2035
     migration_years: int = 2
+    require_signed_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,8 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         raise ConfigError("policy.quantum_year must be a valid year.")
     if type(policy.migration_years) is not int or policy.migration_years < 0:
         raise ConfigError("policy.migration_years must be a whole number, 0 or more.")
+    if type(policy.require_signed_approval) is not bool:
+        raise ConfigError("policy.require_signed_approval must be true or false.")
     raw_assets = raw.get("asset", [])
     if not isinstance(raw_assets, list) or not all(isinstance(entry, dict) for entry in raw_assets):
         raise ConfigError("[[asset]] entries must be tables.")
