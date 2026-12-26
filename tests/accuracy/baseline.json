@@ -1,0 +1,12 @@
+{
+  "total": 44,
+  "tp": 22,
+  "fp": 0,
+  "fn": 0,
+  "tn": 22,
+  "role_ok": 22,
+  "precision": 1.0,
+  "recall": 1.0,
+  "role_accuracy": 1.0,
+  "misses": []
+}
