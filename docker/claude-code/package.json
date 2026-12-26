@@ -1,0 +1,8 @@
+{
+  "name": "pqshift-claude-code",
+  "private": true,
+  "description": "Pins the Claude Code CLI installed in the Docker image.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.358"
+  }
+}

@@ -7,11 +7,11 @@ import os
 import sys
 from pathlib import Path
 
-from pqshift import antigravity, export, plan, review, signing, target
+from pqshift import ai, antigravity, export, plan, review, signing, target
 from pqshift.workspace import ERRORS, Workspace
 
 COMMANDS = ("web", "scan", "plan", "export", "draft", "migrate-draft", "show", "approve", "reject", "log", "diff", "reset", "setup", "login", "keygen")
-AI = ["auto", "antigravity", "agy", "api", "claude-code", "off"]
+AI = ["auto", "antigravity", "agy", "claude", "api", "claude-code", "off"]
 FAIL_ON_BANDS = {
     "fix-now": {"Fix now"},
     "fix-next": {"Fix now", "Fix next"},
@@ -70,7 +70,7 @@ def _parser() -> argparse.ArgumentParser:
         return command
 
     def add_ai(command) -> None:
-        command.add_argument("--ai", default="auto", choices=AI, help="AI provider (default: Antigravity Google login if installed, else Claude)")
+        command.add_argument("--ai", default="auto", choices=AI, help="AI provider (default: your choice on the review page, else Antigravity, else Claude)")
         command.add_argument("--model", default="", help="Model override (default: built-in selection)")
 
     web = add("web", "scan a project and open the review page (the default)", needs_target=False)
@@ -109,7 +109,8 @@ def _parser() -> argparse.ArgumentParser:
     reset.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     setup_cmd = commands.add_parser("setup", help="download and verify Antigravity CLI", description="Download and verify the official Antigravity ACP binary.")
     setup_cmd.add_argument("--force", action="store_true", help="re-download even if already installed")
-    sign_in = commands.add_parser("login", help="sign in with your Google Account via Antigravity", description="Sign in with your Google Account via Antigravity.")
+    sign_in = commands.add_parser("login", help="sign in to Antigravity with your Google Account, or to Claude", description="Sign in to Antigravity with your Google Account, or to Claude.")
+    sign_in.add_argument("--claude", action="store_true", help="sign in to Claude instead, through Claude Code")
     sign_in.add_argument("--no-browser", action="store_true", help="use terminal link-and-code flow instead of opening a browser")
     keygen_cmd = commands.add_parser("keygen", help="create an ML-DSA-65 signing key for a reviewer", description="Create an ML-DSA-65 signing key for a reviewer.")
     keygen_cmd.add_argument("--name", required=True, help="reviewer's full name")
@@ -126,6 +127,14 @@ def _run(args) -> int:
         print(f"Antigravity CLI ready at {exe}. Next: pqshift login")
         return 0
     if args.command == "login":
+        if args.claude:
+            from pqshift import claude_login
+
+            st = claude_login.login()
+            print(f"Signed in to Claude ({st.account})." if st.account else "Signed in to Claude.")
+            if ai.preferred() != "claude":
+                print("Antigravity is still used first. Add --ai claude to use Claude, or choose it on the review page.")
+            return 0
         no_browser = True if args.no_browser else None
         st = antigravity.login(no_browser=no_browser, progress=_say)
         print(f"Signed in with Antigravity ({st.account})." if st.account else "Signed in with Antigravity.")

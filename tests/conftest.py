@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from pqshift import config
+from pqshift import ai, config
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -87,6 +87,13 @@ exposure = "internal"
 stored = false
 owner = "Support"
 """
+
+
+@pytest.fixture(autouse=True)
+def _own_settings(tmp_path_factory, monkeypatch):
+    """Tests must not read or change the AI this person chose."""
+    path = tmp_path_factory.mktemp("settings") / "settings.json"
+    monkeypatch.setattr(ai, "settings_path", lambda: path)
 
 
 @pytest.fixture

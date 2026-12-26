@@ -1,5 +1,13 @@
 FROM node:24-trixie-slim AS node-base
 
+# Claude Code, pinned with checksums. The program is in the platform package, so its install script isn't needed.
+FROM node-base AS claude-code
+WORKDIR /opt/claude-code
+COPY docker/claude-code/package.json docker/claude-code/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund \
+    && mv "node_modules/@anthropic-ai/claude-code-linux-$(node -p process.arch)/claude" /opt/claude \
+    && chmod 755 /opt/claude
+
 FROM python:3.12-slim-trixie AS builder
 COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-base /usr/local/lib/node_modules /usr/local/lib/node_modules
@@ -29,6 +37,8 @@ COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-base /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+COPY --from=claude-code /opt/claude /usr/local/bin/claude
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/pqshift/qscan /opt/pqshift/qscan
@@ -64,6 +74,7 @@ ENV PATH="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \
     PQSHIFT_HOST="0.0.0.0" \
     PQSHIFT_NO_BROWSER="1" \
     PQSHIFT_DOCKER="1" \
+    DISABLE_AUTOUPDATER="1" \
     PYTHONDONTWRITEBYTECODE="1" \
     PYTHONUNBUFFERED="1"
 

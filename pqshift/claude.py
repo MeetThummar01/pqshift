@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from pqshift.ai import AIError, Ask, Question, Reply, choose as _choose
+from pqshift.ai import AIError, AIStatus, Ask, Question, Reply, choose as _choose
 
 
 ClaudeError = AIError
@@ -19,6 +19,34 @@ DEFAULT_MODELS = {"fast": "claude-sonnet-5-6", "strong": "claude-opus-5-6"}
 
 def _model_for(question: Question) -> str:
     return question.model or DEFAULT_MODELS.get(question.tier, "claude-opus-5-6")
+
+
+def probe() -> AIStatus:
+    """Detect whether Claude Code is installed and signed in."""
+    exe = shutil.which("claude")
+    if not exe:
+        return AIStatus(
+            "claude-code", "Claude Code", False, False,
+            message="Claude Code isn't installed. Get it from https://claude.com/claude-code, or set ANTHROPIC_API_KEY.",
+        )
+    try:
+        result = subprocess.run(
+            [exe, "auth", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return AIStatus("claude-code", "Claude Code", True, False, message="Timed out checking the Claude login.")
+    except OSError as error:
+        return AIStatus("claude-code", "Claude Code", True, False, message=f"Could not start Claude Code: {error}")
+    try:
+        login = json.loads(result.stdout)
+        signed_in, account = bool(login["loggedIn"]), login.get("email") or ""
+    except (ValueError, KeyError, TypeError):
+        signed_in, account = True, ""  # older versions can't say, so let the first question find out
+    return AIStatus(
+        "claude-code", "Claude Code", True, signed_in, account if signed_in else "",
+        "" if signed_in else "Sign in to Claude (on the page, or with pqshift login --claude) to use it.",
+    )
 
 
 def ask_api(question: Question) -> dict:

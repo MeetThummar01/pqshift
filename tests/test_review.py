@@ -148,6 +148,7 @@ def test_the_page_drafts_rejects_and_approves(project, monkeypatch):
 
     st = ai.AIStatus("test", "Test AI", True, True)
     monkeypatch.setattr(ai, "resolve", lambda name="auto": (st, "test", ask))
+    monkeypatch.setattr(ai, "providers", lambda mode="auto": {"antigravity": st, "claude": st})
     app = web.create_app()
     client = app.test_client()
     headers = {"X-Pqshift-Token": app.config["TOKEN"]}

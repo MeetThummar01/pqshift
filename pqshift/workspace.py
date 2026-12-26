@@ -27,23 +27,22 @@ class Workspace:
         self.reviews = review.Reviews(self.project)
         self.report = scanner.survey(self.project, progress)
         self.note = triage.describe(self.project, self.report, self.ask, progress, model=self.model, ai_name=self.ai_name)
-        if not self.ask and self.ai_status.provider == "antigravity" and self.ai_status.installed and self.ai_status.message and not self.note:
+        if not self.ask and self.ai_status.provider != "off" and self.ai_status.installed and self.ai_status.message and not self.note:
             self.note = self.ai_status.message
 
     def bind_ai(self, status: ai_mod.AIStatus | None = None) -> ai_mod.AIStatus:
         """Bind AI credentials synchronously so can_draft updates immediately after sign-in."""
-        if status is not None and status.logged_in and status.provider == "antigravity":
-            from pqshift import antigravity
-
-            label = f"Antigravity ({status.account})" if status.account else "Antigravity (Google)"
-            st, name, ask = status, label, antigravity.ask_antigravity
-        else:
-            st, name, ask = ai_mod.resolve(self.ai_mode)
+        st, name, ask = ai_mod.connect(status) if status is not None else ai_mod.resolve(self.ai_mode)
         with self._lock:
-            self.ai_status, self.ai_name, self.ask = st, name, ask
-            if ask:
+            if ask and self.needs_triage:
                 self.note = ""
+            self.ai_status, self.ai_name, self.ask = st, name, ask
         return st
+
+    @property
+    def needs_triage(self) -> bool:
+        """True when no AI has read the flagged files yet, or it couldn't finish."""
+        return not self.ask or self.note.startswith(triage.UNREAD)
 
     def triage_ai(self, progress: Progress = quiet) -> None:
         """Run triage in the background once AI credentials are bound."""
@@ -104,8 +103,8 @@ class Workspace:
             ask, status, ai_name, model = self.ask, self.ai_status, self.ai_name, self.model
         if not ask:
             if status.installed and not status.logged_in:
-                raise ai_mod.AuthRequiredError(status.message or "Sign in with Google (`pqshift login`) to draft changes.")
-            raise ai_mod.AIError(status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
+                raise ai_mod.AuthRequiredError(status.message or "Sign in to Antigravity or Claude to draft changes.")
+            raise ai_mod.AIError(status.message or "Drafting needs Antigravity or Claude.")
         site = self.site(path)
         project = self.project if run_tests is None else self.project.with_tests(run_tests)
         before = review.read_source(project, site.path)
@@ -122,8 +121,8 @@ class Workspace:
             found = next((s for s in (*self.report.sites, *self.report.waiting, *self.report.leave) if s.path == path), None)
         if not ask:
             if status.installed and not status.logged_in:
-                raise ai_mod.AuthRequiredError(status.message or "Sign in with Google (`pqshift login`) to draft migrations.")
-            raise ai_mod.AIError(status.message or "Drafting needs Antigravity (`agy login`) or Claude.")
+                raise ai_mod.AuthRequiredError(status.message or "Sign in to Antigravity or Claude to draft migrations.")
+            raise ai_mod.AIError(status.message or "Drafting needs Antigravity or Claude.")
         if found is None:
             raise review.ReviewError(f"The scan found no legacy readers in {path}.")
         if not found.legacy_only:

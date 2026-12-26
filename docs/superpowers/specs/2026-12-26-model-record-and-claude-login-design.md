@@ -41,7 +41,7 @@ Approved 26 December 2026. Work happens directly on `main`.
 ## Plan
 
 - [x] Model record: `ai.Reply`, both providers, `Draft`, `Reviews`, page and command line, with tests.
-- [ ] Provider choice: `ai.resolve`, `ai.providers`, saved setting, Claude status check, with tests.
-- [ ] Claude sign-in session and web endpoints, with tests against a fake `claude`.
-- [ ] Page: one panel with both providers.
-- [ ] Docker image, README, and a check in a real container.
+- [x] Provider choice: `ai.resolve`, `ai.providers`, saved setting, Claude status check, with tests.
+- [x] Claude sign-in session and web endpoints, with tests against a fake `claude`.
+- [x] Page: one panel with both providers.
+- [x] Docker image, README, and a check in a real container.

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, Response, abort, jsonify, render_template, request
 
-from pqshift import ai as ai_mod, antigravity, milestones, plan, ranking, review, target
+from pqshift import ai as ai_mod, antigravity, claude_login, milestones, plan, ranking, review, target
 from pqshift.workspace import ERRORS, Workspace
 
 WILDCARD_HOSTS = {"", "0.0.0.0", "::", "*"}
@@ -61,6 +61,7 @@ def create_app(
     ai_triage = {"running": False, "error": ""}
     ai_login = {
         "running": False,
+        "provider": "antigravity",
         "phase": "idle",
         "mode": "code" if antigravity.is_headless() else "browser",
         "login_id": "",
@@ -71,33 +72,76 @@ def create_app(
     }
     active_login: dict[str, object] = {"session": None, "cancelled": False}
     active_setup: dict[str, bool] = {"cancelled": False}
-    ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
+    ai_mode = {"now": "antigravity" if ai == "agy" else ai}  # --ai, until someone chooses on the page
+    ai_found: dict[str, ai_mod.AIStatus] = {}  # the last login check of each AI
+    ai_probe = threading.Lock()
     state_cache: dict[str, object] = {"key": None, "body": None}
     approvals: dict[str, int] = {"count": 0}
     lock = threading.RLock()
 
+    def found_ai(refresh: bool = False) -> dict[str, ai_mod.AIStatus]:
+        with ai_probe:
+            if refresh or not ai_found:
+                ai_found.update(ai_mod.providers(ai_mode["now"]))
+            return dict(ai_found)
+
+    def use_ai(status: ai_mod.AIStatus | None = None) -> None:
+        """Point the open project at the AI to use now, after a login or a new choice."""
+        if status is not None:
+            with ai_probe:
+                ai_found[ai_mod.side(status.provider)] = status
+        chosen = ai_mod.pick(ai_mode["now"], found_ai())
+        with lock:
+            now = spaces.get("now")
+        if now is None:
+            return
+        unread = now.needs_triage
+        now.ai_mode = ai_mode["now"]
+        now.bind_ai(chosen)
+        with lock:
+            if not (now.ask and unread) or ai_triage["running"]:
+                return
+            ai_triage.update(running=True, error="")
+        threading.Thread(target=_run_triage, args=(now,), daemon=True).start()
+
+    def _run_triage(now: Workspace) -> None:
+        try:
+            now.triage_ai()
+        except ERRORS as err:
+            with lock:
+                if spaces.get("now") is now:
+                    ai_triage["error"] = str(err)
+        except Exception:
+            app.logger.exception("Post-login triage failed")
+        finally:
+            with lock:
+                ai_triage["running"] = False
+
     def current_ai(refresh: bool = False) -> dict:
+        found = found_ai(refresh)
+        mode = ai_mode["now"]
         with lock:
             now = spaces.get("now")
             setup_snap = dict(ai_setup)
             login_snap = dict(ai_login)
-            cached = ai_cached["status"]
-        if now is not None and not refresh:
-            st = now.ai_status
-        elif cached is not None and not refresh:
-            st = cached
-        else:
-            st = ai_mod.status(ai)
-            with lock:
-                ai_cached["status"] = st
+        st = now.ai_status if now is not None and not refresh else ai_mod.pick(mode, found)
+        chosen = ai_mod.preferred() if mode == "auto" else ai_mod.side(mode)
         return {
+            "providers": [
+                {
+                    "id": name, "name": ai_mod.NAMES[name], "label": each.label, "installed": each.installed,
+                    "logged_in": each.logged_in, "account": each.account, "message": each.message,
+                    "chosen": name == chosen, "in_use": st.logged_in and ai_mod.side(st.provider) == name,
+                }
+                for name, each in found.items()
+            ],
             "provider": st.provider,
             "label": st.label,
             "installed": st.installed,
             "logged_in": st.logged_in,
             "account": st.account,
             "message": st.message,
-            "offer_google": st.offer_google,
+            "standing_in_for": st.standing_in_for,
             "headless": antigravity.is_headless(),
             "setup_running": setup_snap["running"],
             "login_running": login_snap["running"],
@@ -115,7 +159,7 @@ def create_app(
             if opening["running"]:
                 raise review.ReviewError("A scan is already running.")
             if ai_setup["running"] or ai_login["running"] or ai_triage["running"]:
-                raise review.ReviewError("Antigravity setup, sign-in, or triage is in progress. Finish that first, then open a project.")
+                raise review.ReviewError("AI setup, sign-in, or triage is in progress. Finish that first, then open a project.")
             if any(job["running"] for job in jobs.values()):
                 raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
             if approvals["count"] > 0:
@@ -129,11 +173,13 @@ def create_app(
                 opening["message"] = message
 
         try:
-            opened = Workspace(link, ai, run_tests, report_progress, model=model)
+            opened = Workspace(link, ai_mode["now"], run_tests, report_progress, model=model)
             with lock:
                 jobs.clear()
                 spaces["now"] = opened
-                ai_cached["status"] = opened.ai_status
+            with ai_probe:
+                if ai_found and ai_mod.pick(ai_mode["now"], ai_found) != opened.ai_status:
+                    ai_found.clear()  # a login changed since the last check
         except ERRORS as error:
             with lock:
                 opening["error"] = str(error)
@@ -324,13 +370,9 @@ def create_app(
             if active_setup["cancelled"]:
                 return
             st = antigravity.probe()
-            with lock:
-                if active_setup["cancelled"]:
-                    return
-                ai_cached["status"] = st
-                now = spaces.get("now")
-            if now is not None:
-                now.bind_ai(st)
+            if active_setup["cancelled"]:
+                return
+            use_ai(st)
             with lock:
                 if not active_setup["cancelled"]:
                     ai_setup.update(running=False, phase="done", message="Antigravity CLI ready.", error="")
@@ -355,8 +397,11 @@ def create_app(
     @app.post("/api/ai/login")
     def ai_login_start():
         body = _json_body()
+        provider = body.get("provider", "antigravity")
         no_browser = body.get("no_browser")
         auto_install = body.get("auto_install", True)
+        if not isinstance(provider, str) or provider not in ai_mod.NAMES:
+            abort(400, "provider must be antigravity or claude.")
         if no_browser is not None and type(no_browser) is not bool:
             abort(400, "no_browser must be true, false, or null.")
         if type(auto_install) is not bool:
@@ -365,10 +410,12 @@ def create_app(
 
         with lock:
             if ai_login["running"] or ai_setup["running"]:
-                raise review.ReviewError("Google sign-in or setup is already in progress.")
+                raise review.ReviewError("A sign-in or setup is already in progress.")
             if opening["running"]:
                 raise review.ReviewError("A scan is running. Wait for it to finish.")
-            if not antigravity.find_agy() and not auto_install:
+            if provider == "claude":
+                claude_login.find()  # says how to get Claude Code if it's missing
+            elif not antigravity.find_agy() and not auto_install:
                 raise review.ReviewError("Antigravity CLI is not set up yet.")
             login_id = secrets.token_urlsafe(16)
             active_login["cancelled"] = False
@@ -376,19 +423,20 @@ def create_app(
             ai_setup["error"] = ""
             ai_login.update(
                 running=True,
+                provider=provider,
                 phase="starting",
                 mode="code" if use_code else "browser",
                 login_id=login_id,
                 auth_url="",
-                message="Starting Google sign-in...",
+                message=f"Starting {ai_mod.NAMES[provider]} sign-in...",
                 code_submitted=False,
                 error="",
             )
             snap = dict(ai_login)
-        threading.Thread(target=_run_login, args=(login_id, use_code, auto_install), daemon=True).start()
+        threading.Thread(target=_run_login, args=(login_id, provider, use_code, auto_install), daemon=True).start()
         return jsonify(snap), 202
 
-    def _run_login(login_id: str, use_code: bool, auto_install: bool) -> None:
+    def _run_login(login_id: str, provider: str, use_code: bool, auto_install: bool) -> None:
         def report_install(message: str) -> None:
             with lock:
                 if ai_login.get("login_id") == login_id:
@@ -413,7 +461,7 @@ def create_app(
                     ai_login["running"] = False
 
         try:
-            exe = antigravity.find_agy()
+            exe = claude_login.find() if provider == "claude" else antigravity.find_agy()
             if not exe:
                 if not auto_install:
                     raise review.ReviewError("Antigravity CLI is not set up yet.")
@@ -429,12 +477,13 @@ def create_app(
             if active_login["cancelled"]:
                 return
 
-            if not use_code and getattr(antigravity.login, "__module__", "") != "pqshift.antigravity":
+            if provider == "antigravity" and not use_code and getattr(antigravity.login, "__module__", "") != "pqshift.antigravity":
                 with lock:
                     ai_login.update(phase="browser_waiting", message="Waiting for Google sign-in in your browser...")
                 st = antigravity.login(no_browser=False)
             else:
-                session = antigravity.LoginSession(exe, no_browser=use_code, on_update=on_session_update)
+                kind = claude_login.ClaudeLoginSession if provider == "claude" else antigravity.LoginSession
+                session = kind(exe, no_browser=use_code, on_update=on_session_update)
                 with lock:
                     if active_login["cancelled"]:
                         return
@@ -445,37 +494,16 @@ def create_app(
             with lock:
                 if active_login["cancelled"] or ai_login.get("login_id") != login_id:
                     return
-                ai_cached["status"] = st
-                now = spaces.get("now")
-            if now is not None:
-                now.bind_ai(st)
+            use_ai(st)
             with lock:
                 if ai_login.get("login_id") == login_id:
-                    if now is not None:
-                        ai_triage.update(running=True, error="")
                     ai_login.update(
                         running=False,
                         phase="done",
                         auth_url="",
                         error="",
-                        message=f"Signed in as {st.account}." if st.account else "Signed in with Google.",
+                        message=f"Signed in as {st.account}." if st.account else f"Signed in to {ai_mod.NAMES[provider]}.",
                     )
-            if now is not None:
-                def _run_triage() -> None:
-                    try:
-                        now.triage_ai()
-                    except ERRORS as err:
-                        with lock:
-                            if spaces.get("now") is now:
-                                ai_triage["error"] = str(err)
-                    except Exception:
-                        app.logger.exception("Post-login triage failed")
-                    finally:
-                        with lock:
-                            if spaces.get("now") is now:
-                                ai_triage["running"] = False
-
-                threading.Thread(target=_run_triage, daemon=True).start()
         except ERRORS as error:
             with lock:
                 if ai_setup["running"]:
@@ -488,8 +516,8 @@ def create_app(
                 if ai_login.get("login_id") == login_id and not active_login["cancelled"]:
                     ai_login.update(running=False, phase="error", auth_url="", error=str(error), message=str(error))
         except Exception:
-            app.logger.exception("Google sign-in failed")
-            msg = "Google sign-in failed. Check the terminal for details."
+            app.logger.exception("Sign-in failed")
+            msg = f"{ai_mod.NAMES[provider]} sign-in failed. Check the terminal for details."
             with lock:
                 if ai_setup["running"]:
                     ai_setup.update(
@@ -517,7 +545,7 @@ def create_app(
             abort(400, "login_id must be a string.")
         with lock:
             if not ai_login["running"] or (req_id and req_id != ai_login["login_id"]):
-                raise review.ReviewError("No matching Google sign-in session is active.")
+                raise review.ReviewError("No matching sign-in session is active.")
             session = active_login.get("session")
         if session is None:
             raise review.ReviewError("Sign-in is not waiting for an authorization code.")
@@ -533,17 +561,33 @@ def create_app(
             abort(400, "login_id must be a string.")
         with lock:
             if req_id and ai_login["login_id"] and req_id != ai_login["login_id"]:
-                raise review.ReviewError("No matching Google sign-in session is active.")
+                raise review.ReviewError("No matching sign-in session is active.")
             active_login["cancelled"] = True
             active_setup["cancelled"] = True
             session = active_login.get("session")
             active_login["session"] = None
             ai_setup.update(running=False, phase="cancelled" if ai_setup["running"] else ai_setup["phase"], message="", error="")
-            ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="Google sign-in cancelled.")
+            ai_login.update(running=False, phase="cancelled", auth_url="", error="", message="Sign-in cancelled.")
             snap = dict(ai_login)
         if session is not None:
             session.cancel()
         return jsonify(snap)
+
+    @app.post("/api/ai/choose")
+    def ai_choose():
+        """Save which AI to use first. It replaces whatever --ai said."""
+        provider = _field("provider")
+        if provider not in ai_mod.NAMES:
+            abort(400, "provider must be antigravity or claude.")
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
+        ai_mod.prefer(provider)
+        if ai_mode["now"] != "auto":
+            ai_mode["now"] = "auto"
+            found_ai(refresh=True)
+        use_ai()
+        return jsonify(current_ai())
 
     @app.get("/plan.md")
     def plan_file():
@@ -589,6 +633,9 @@ def create_app(
             with lock:
                 if path in jobs:
                     jobs[path]["error"] = str(error)
+            if isinstance(error.__cause__ or error, ai_mod.AIError):  # the login may have expired, so show that
+                found_ai(refresh=True)
+                use_ai()
         except Exception:
             app.logger.exception("Drafting failed")
             with lock:

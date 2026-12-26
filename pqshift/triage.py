@@ -123,6 +123,9 @@ def default_step(site: Site, project: Project) -> str:
     return f"Sign with {project.policy.signatures}, and keep checking old signatures.{needs}"
 
 
+UNREAD = "AI could not read every file"
+
+
 def describe(
     project: Project,
     report: Report,
@@ -187,7 +190,7 @@ def describe(
             if keys[site.path] in cache:
                 _apply(project, report, site, cache[keys[site.path]])
     if problems:
-        return f"AI could not read every file, so some entries are guesses: {problems[0]}"
+        return f"{UNREAD}, so some entries are guesses: {problems[0]}"
     return f"AI read the first {MAX_FILES} files. The other {left} have guesses from their names." if left > 0 else ""
 
 

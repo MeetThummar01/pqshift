@@ -1,4 +1,5 @@
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -168,8 +169,8 @@ if __name__ == "__main__":
 def _isolate_claude_fallback(monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    orig_which = ai.shutil.which
-    monkeypatch.setattr(ai.shutil, "which", lambda cmd: None if cmd == "claude" else orig_which(cmd))
+    orig_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "claude" else orig_which(cmd))
 
 
 def _install_fake_agy(tmp_path: Path, monkeypatch, mode: str = "ok") -> Path:
@@ -210,9 +211,10 @@ def test_antigravity_probe_and_choose_states(tmp_path, monkeypatch):
     label_fb, ask_fb = ai.choose("auto")
     assert label_fb == "Claude API" and ask_fb is not None
     # Antigravity stays the first choice, so the page must keep offering Google sign-in
-    assert ai.status("auto").offer_google and not ai.status("api").offer_google
+    assert ai.status("auto").standing_in_for == "Antigravity" and not ai.status("api").standing_in_for
     page = web.create_app(ai="auto").test_client().get("/api/state", headers={"Host": "127.0.0.1"}).get_json()
-    assert page["ai"]["provider"] == "api" and page["ai"]["offer_google"]
+    assert page["ai"]["provider"] == "api" and page["ai"]["standing_in_for"] == "Antigravity"
+    assert [(p["id"], p["chosen"], p["in_use"]) for p in page["ai"]["providers"]] == [("antigravity", True, False), ("claude", False, True)]
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
     _install_fake_agy(tmp_path, monkeypatch, mode="ok")

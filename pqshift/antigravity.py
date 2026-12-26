@@ -697,14 +697,14 @@ def probe() -> AIStatus:
     return _run_coro(_probe_async(exe))
 
 
-def _valid_oauth_url(raw: str) -> str:
+def _valid_oauth_url(raw: str, hosts: tuple[str, ...] = (OAUTH_HOST,)) -> str:
     cleaned = raw.strip().rstrip(").,;]>")
     parsed = urllib.parse.urlsplit(cleaned)
     try:
         port = parsed.port
     except ValueError:
         return ""
-    if parsed.scheme == "https" and parsed.hostname == OAUTH_HOST and not parsed.username and not parsed.password and port is None:
+    if parsed.scheme == "https" and parsed.hostname in hosts and not parsed.username and not parsed.password and port is None:
         return cleaned
     return ""
 
@@ -761,7 +761,29 @@ def _format_login_error(text: str) -> str:
 
 
 class LoginSession:
-    """Thread-safe subprocess driver for browser or `--no-browser` URL-and-code Google login."""
+    """Thread-safe subprocess driver for browser or `--no-browser` URL-and-code Google login.
+
+    Another provider's login works the same way, so it overrides the parts below.
+    """
+
+    brand = "Google"
+    cli = "Antigravity CLI"
+    url_pattern = GOOGLE_OAUTH_URL
+    url_hosts: tuple[str, ...] = (OAUTH_HOST,)
+    link_text = "Open the Google link, sign in, then paste the code or callback URL."
+    try_again = ""  # what the command prints when it wants the code again, if it ever does
+
+    def _subargs(self) -> tuple[str, ...]:
+        return ("login", "--no-browser") if self.mode == "code" else ("login",)
+
+    def _env(self) -> dict[str, str]:
+        return _clean_env()
+
+    def _probe(self) -> AIStatus:
+        return probe()
+
+    def _explain(self, text: str) -> str:
+        return _format_login_error(text)
 
     def __init__(
         self,
@@ -782,7 +804,7 @@ class LoginSession:
         self._cancelled = False
         self._phase = "starting"
         self._auth_url = ""
-        self._message = "Starting Google sign-in..."
+        self._message = f"Starting {self.brand} sign-in..."
         self._error = ""
         self._code_submitted = False
         self._status: AIStatus | None = None
@@ -812,14 +834,13 @@ class LoginSession:
                 return
         with _sessions_lock:
             _active_sessions.add(self)
-        subargs = ("login", "--no-browser") if self.mode == "code" else ("login",)
-        cmd, args = _launch_args(self.exe, *subargs)
+        cmd, args = _launch_args(self.exe, *self._subargs())
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "bufsize": 0,
-            "env": _clean_env(),
+            "env": self._env(),
         }
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -830,7 +851,7 @@ class LoginSession:
         except OSError as error:
             with _sessions_lock:
                 _active_sessions.discard(self)
-            self._finish_error(f"Could not start Antigravity CLI: {error}")
+            self._finish_error(f"Could not start {self.cli}: {error}")
             return
 
         emit_needed = False
@@ -843,7 +864,7 @@ class LoginSession:
                 return
             if self.mode == "browser":
                 self._phase = "browser_waiting"
-                self._message = "Waiting for Google sign-in in your browser..."
+                self._message = f"Waiting for {self.brand} sign-in in your browser..."
                 emit_needed = True
         if emit_needed:
             self._emit()
@@ -862,6 +883,7 @@ class LoginSession:
         raw_buf = ""
 
         def scan(eof: bool = False) -> None:
+            nonlocal raw_buf
             cleaned = ANSI_ESCAPE.sub("", raw_buf)
             changed = False
             with self._lock:
@@ -869,17 +891,24 @@ class LoginSession:
                     self._stdout_tail = cleaned[-1024:]
                 else:
                     self._stderr_tail = cleaned[-1024:]
+                if self.try_again and self._phase == "verifying" and self.try_again in cleaned:
+                    raw_buf = ""  # so the next attempt is judged on what it prints
+                    self._phase = "awaiting_code"
+                    self._code_submitted = False
+                    self._message = self.link_text
+                    self._error = "That isn't the whole code. Copy all of it and paste it again."
+                    changed = True
                 if not self._auth_url:
-                    match = GOOGLE_OAUTH_URL.search(cleaned)
+                    match = self.url_pattern.search(cleaned)
                     # Wait until whitespace/delimiter or EOF so a 4 KiB read split cannot truncate the URL.
                     if match and (eof or match.end() < len(cleaned)):
-                        if valid := _valid_oauth_url(match.group(0)):
+                        if valid := _valid_oauth_url(match.group(0), self.url_hosts):
                             if self.mode == "code" or CODE_PROMPT.search(cleaned):
                                 self._auth_url = valid
                                 self.mode = "code"
                                 if self._phase in ("starting", "browser_waiting"):
                                     self._phase = "awaiting_code"
-                                    self._message = "Open the Google link, sign in, then paste the code or callback URL."
+                                    self._message = self.link_text
                                 self._url_event.set()
                                 changed = True
             if changed:
@@ -920,14 +949,16 @@ class LoginSession:
                     else:
                         with self._lock:
                             err_text = self._stderr_tail.strip() or self._stdout_tail.strip()
-                        self._finish_error(_format_login_error(err_text))
+                        self._finish_error(self._explain(err_text))
                     return
 
                 now = time.monotonic()
                 with self._lock:
                     phase = self._phase
                     has_url = bool(self._auth_url)
-                    if phase == "verifying" and exchange_deadline is None:
+                    if phase != "verifying":
+                        exchange_deadline = None
+                    elif exchange_deadline is None:
                         exchange_deadline = now + EXCHANGE_TIMEOUT
 
                 if self._cancelled:
@@ -936,7 +967,7 @@ class LoginSession:
                     return
                 if self.mode == "code" and not has_url and now > url_deadline:
                     _kill_process_tree(proc)
-                    self._finish_error("Antigravity did not print a Google sign-in link.")
+                    self._finish_error(f"{self.cli} did not print a {self.brand} sign-in link.")
                     return
                 if exchange_deadline is not None and now > exchange_deadline:
                     _kill_process_tree(proc)
@@ -944,7 +975,7 @@ class LoginSession:
                     return
                 if now > deadline:
                     _kill_process_tree(proc)
-                    self._finish_error("Google sign-in timed out after 5 minutes.")
+                    self._finish_error(f"{self.brand} sign-in timed out after 5 minutes.")
                     return
                 time.sleep(0.1)
         finally:
@@ -953,12 +984,12 @@ class LoginSession:
 
     def _finish_success(self) -> None:
         try:
-            st = probe()
+            st = self._probe()
         except Exception as error:
-            self._finish_error(f"Could not verify Google login: {error}")
+            self._finish_error(f"Could not verify {self.brand} login: {error}")
             return
         if not st.logged_in:
-            self._finish_error(st.message or "Google sign-in did not complete.")
+            self._finish_error(st.message or f"{self.brand} sign-in did not complete.")
             return
         with self._lock:
             if self._cancelled or self._phase in ("done", "error", "cancelled"):
@@ -966,7 +997,7 @@ class LoginSession:
             self._status = st
             self._phase = "done"
             self._auth_url = ""
-            self._message = f"Signed in as {st.account}." if st.account else "Signed in with Google."
+            self._message = f"Signed in as {st.account}." if st.account else f"Signed in with {self.brand}."
             self._error = ""
         self._url_event.set()
         self._done_event.set()
@@ -991,7 +1022,7 @@ class LoginSession:
             self._phase = "cancelled"
             self._auth_url = ""
             self._error = ""
-            self._message = "Google sign-in cancelled."
+            self._message = f"{self.brand} sign-in cancelled."
         self._url_event.set()
         self._done_event.set()
         self._emit()
@@ -1017,14 +1048,16 @@ class LoginSession:
                 raise AIError("Sign-in session has already ended. Start again.")
             self._code_submitted = True
             self._phase = "verifying"
-            self._message = "Completing Google sign-in..."
+            self._message = f"Completing {self.brand} sign-in..."
+            self._error = ""
         self._emit()
         try:
             proc.stdin.write(f"{cleaned}\n".encode("utf-8"))
             proc.stdin.flush()
-            proc.stdin.close()
+            if not self.try_again:
+                proc.stdin.close()
         except (OSError, ValueError) as error:
-            self._finish_error(f"Could not deliver code to Antigravity CLI: {error}")
+            self._finish_error(f"Could not deliver the code to {self.cli}: {error}")
 
     def cancel(self) -> None:
         self._cancelled = True
@@ -1036,13 +1069,13 @@ class LoginSession:
     def wait(self, timeout: float = LOGIN_TIMEOUT + 10.0) -> AIStatus:
         if not self._done_event.wait(timeout=timeout):
             self.cancel()
-            raise AIError("Google sign-in timed out after 5 minutes.")
+            raise AIError(f"{self.brand} sign-in timed out after 5 minutes.")
         with self._lock:
             if self._phase == "done" and self._status is not None:
                 return self._status
             if self._phase == "cancelled":
-                raise AIError("Google sign-in was cancelled.")
-            raise AuthRequiredError(self._error or "Google sign-in did not complete.")
+                raise AIError(f"{self.brand} sign-in was cancelled.")
+            raise AuthRequiredError(self._error or f"{self.brand} sign-in did not complete.")
 
 
 def cancel_active_logins() -> None:

@@ -89,3 +89,11 @@ a { color: var(--accent); }
 .milestone-head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; margin-bottom: 4px; }
 .milestone-status { font-weight: 600; font-size: 13px; white-space: nowrap; }
 @media (max-width: 860px) { .headline { padding: 16px 16px 0; } .milestones { margin: 12px 16px 0; } #open { flex: 1 1 100%; } #queue { max-height: 50vh; } }
+.ai { margin: 16px 24px 0; padding: 10px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.ai summary { cursor: pointer; font-weight: 600; }
+.ai-row { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 6px 16px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.ai-row .check { margin: 0; cursor: pointer; }
+.ai-buttons, .ai-step { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+#ai-body > p, #ai-body > .ai-step { margin-top: 12px; }
+a.act { text-decoration: none; }
+@media (max-width: 860px) { .ai { margin: 12px 16px 0; } .ai-row { grid-template-columns: minmax(0, 1fr); } }

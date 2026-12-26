@@ -20,11 +20,15 @@ AI reads flagged files during triage and writes replacement drafts. By default, 
 uv run pqshift login
 ```
 
-You can also click **Set up and Sign in with Google** inside the web review page. If you do not want Antigravity, pqshift falls back to Claude when `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or Claude Code is configured, or runs scan-only with `--ai off`. You can pick `--ai auto`, `--ai antigravity`, `--ai api`, `--ai claude-code`, or `--ai off`, and override the model with `--model` or `PQSHIFT_MODEL`.
+To use Claude, install [Claude Code](https://claude.com/claude-code) and run `uv run pqshift login --claude`, or set `ANTHROPIC_API_KEY`.
+
+The **AI for drafting** panel on the review page shows both, lets you sign in to either, and lets you choose which one goes first. Antigravity goes first until you choose Claude. The choice is saved in `~/.pqshift/settings.json`. If the one you chose isn't signed in, pqshift uses the other and says so.
+
+On the command line, `--ai antigravity` or `--ai claude` uses only that one, `--ai api` or `--ai claude-code` picks how to reach Claude, and `--ai off` only scans. Override the model with `--model` or `PQSHIFT_MODEL`. Every draft and decision records which AI and model wrote the code.
 
 ## Run in Docker
 
-Run pqshift inside an isolated, read-only container with `qscan`, Node 24, and the Linux Antigravity CLI pre-installed:
+Run pqshift inside an isolated, read-only container with `qscan`, Node 24, Antigravity, and Claude Code pre-installed:
 
 ```
 docker compose up --build
@@ -43,7 +47,7 @@ docker compose --profile sandbox run --rm --service-ports sandbox
 docker compose --profile test run --rm test
 ```
 
-Open `http://127.0.0.1:8420`, click **Sign in with Google**, follow the Google sign-in link in your desktop browser, and paste the authorization code or callback URL back into the page. The `pqshift-data` volume preserves Google credentials, cloned GitHub repositories, and logs across container rebuilds. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`.
+Open `http://127.0.0.1:8420`, click **Sign in with Google** or **Sign in with Claude**, open the link in your own browser, sign in, and paste the code back into the page. The `pqshift-data` volume keeps both logins, your choice of AI, cloned GitHub repositories, and logs when the container is rebuilt. You can also sign in from a terminal with `docker compose exec pqshift pqshift login --no-browser`, or `pqshift login --claude`.
 
 When approving edits on a bind-mounted Linux repository under `/workspace` where your host user ID differs from `1000`, pass matching build arguments so both `/data` and `/workspace` stay writable:
 

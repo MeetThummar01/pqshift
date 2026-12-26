@@ -4,7 +4,8 @@ let state = { project: null, ai: null, ai_setup: {}, ai_login: {}, ai_triage: {}
 let selected = decodeURIComponent(location.hash.slice(1)) || null;
 let polling = null;
 let pollSeq = 0;
-let startLoginKey = "";
+let aiKey = "";
+let aiNeeded = false;
 let lastOpeningError = "";
 let pendingDetailRender = false;
 
@@ -15,10 +16,12 @@ function h(tag, props = {}, ...children) {
   return node;
 }
 
-function safeGoogleUrl(raw) {
+const loginHosts = { antigravity: ["accounts.google.com"], claude: ["claude.ai", "claude.com"] };
+
+function safeLoginUrl(provider, raw) {
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol !== "https:" || parsed.hostname !== "accounts.google.com") return "";
+    if (parsed.protocol !== "https:" || !loginHosts[provider]?.includes(parsed.hostname)) return "";
     if (parsed.username || parsed.password || parsed.port) return "";
     return parsed.href;
   } catch {
@@ -68,137 +71,125 @@ const tone = { "Fix now": "now", "Fix next": "next", Plan: "plan", Upgraded: "do
 const milestoneTone = { Done: "done", "On track": "done", "At risk": "next", Overdue: "now" };
 
 function loginStateKey() {
-  const ai = state.ai || {};
-  const setup = state.ai_setup || {};
-  const login = state.ai_login || {};
-  return [
-    ai.provider, ai.installed, ai.logged_in, ai.account, ai.headless, ai.offer_google,
-    setup.running, setup.phase, setup.error,
-    login.running, login.phase, login.login_id, login.auth_url, login.code_submitted, login.error,
-  ].join("|");
+  const { ai_setup: setup = {}, ai_login: login = {} } = state;
+  return JSON.stringify([
+    state.ai?.providers, state.ai?.standing_in_for, setup.running, setup.phase, setup.error,
+    login.running, login.provider, login.phase, login.login_id, login.auth_url, login.code_submitted, login.error,
+  ]);
 }
 
-function buildLoginNodes(compact = false) {
-  const ai = state.ai;
-  if (!ai) return [];
-  const setup = state.ai_setup || {};
-  const login = state.ai_login || {};
-  const statusMsg = (login.running ? login.message : setup.running ? setup.message : "") || "Working...";
-  const errorMsg = login.error || setup.error || "";
+const loginMessage = () =>
+  (state.ai_login?.running ? state.ai_login.message : state.ai_setup?.running ? state.ai_setup.message : "") || "Working...";
 
-  if (login.running && login.phase === "awaiting_code") {
-    const url = safeGoogleUrl(login.auth_url);
-    const linkBtn = url
-      ? h("a", { href: url, target: "_blank", rel: "noopener noreferrer", className: "act", style: "margin-right:8px" }, "Open Google sign-in")
-      : null;
-    const copyBtn = url
-      ? h("button", { type: "button", className: "act quiet", style: "margin-right:8px" }, "Copy link")
-      : null;
-    if (copyBtn) {
-      copyBtn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(url);
-          copyBtn.textContent = "Copied";
-        } catch {
-          copyBtn.textContent = "Select link above";
-        }
-      };
-    }
-    const codeInput = h("input", {
-      type: "text",
-      placeholder: "Paste authorization code or callback URL",
-      autocomplete: "off",
-      spellcheck: false,
-      required: true,
-    });
-    codeInput.dataset.role = "login-code";
-    const submitBtn = h("button", { type: "submit", className: "act" }, "Submit code");
-    const cancelBtn = h("button", { type: "button", className: "act quiet" }, "Cancel");
-    cancelBtn.onclick = cancelGoogleLogin;
-    const form = h("form", { style: "margin-top:8px" }, codeInput, submitBtn, cancelBtn);
-    form.onsubmit = (event) => {
-      event.preventDefault();
-      submitGoogleCode(codeInput.value, login.login_id, submitBtn);
+// The link and the box to paste the code into, or a progress line.
+function loginProgress() {
+  const login = state.ai_login || {};
+  const cancel = h("button", { type: "button", className: "act quiet" }, "Cancel");
+  cancel.onclick = cancelLogin;
+  if (!login.running || login.phase !== "awaiting_code") {
+    return [h("div", { className: "ai-step" }, h("span", { className: "login-status", role: "status" }, loginMessage()), cancel)];
+  }
+  const out = [h("p", { className: "login-status" }, login.message)];
+  const url = safeLoginUrl(login.provider, login.auth_url);
+  if (url) {
+    const copy = h("button", { type: "button", className: "act quiet" }, "Copy link");
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        copy.textContent = "Copied";
+      } catch {
+        copy.textContent = "Right-click the link to copy it";
+      }
     };
-    const box = [
-      h("span", { className: "login-status" }, login.message || "Open Google sign-in, then paste the code or callback URL."),
-      h("div", { style: "margin-top:8px" }, linkBtn, copyBtn),
-      form,
-    ];
-    if (errorMsg) box.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
-    return box;
+    out.push(h("div", { className: "ai-step" },
+      h("a", { href: url, target: "_blank", rel: "noopener noreferrer", className: "act" }, `Open ${login.provider === "claude" ? "Claude" : "Google"} sign-in`), copy));
   }
+  const code = h("input", { type: "text", autocomplete: "off", spellcheck: false, required: true });
+  code.dataset.role = "login-code";
+  const submit = h("button", { type: "submit", className: "act" }, "Submit code");
+  const form = h("form", {}, h("label", { className: "wide" }, login.provider === "claude" ? "Code" : "Code, or the address you ended up on", code), submit, cancel);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    submitCode(code.value, login.login_id, submit);
+  };
+  return [...out, form];
+}
 
-  if (setup.running || login.running || ai.login_running) {
-    const cancelBtn = h("button", { type: "button", className: "act quiet", style: "margin-left:10px" }, "Cancel");
-    cancelBtn.onclick = cancelGoogleLogin;
-    return [h("span", { className: "login-status" }, statusMsg), cancelBtn];
-  }
-
-  if (ai.provider === "antigravity" && !ai.installed) {
-    const btn = h("button", { type: "button", className: "act", style: "margin-right:10px" }, "Set up and Sign in with Google");
-    btn.onclick = () => startGoogleLogin();
-    const nodes = [btn, compact ? "Antigravity will download once and ask you to sign in." : "Sets up Antigravity once and turns on AI drafting."];
-    if (errorMsg) nodes.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
-    return nodes;
-  }
-
-  if (ai.offer_google || (ai.provider === "antigravity" && !ai.logged_in)) {
-    const btn = h("button", { type: "button", className: compact ? "act" : "act quiet", style: "margin-right:10px" }, "Sign in with Google");
-    btn.onclick = () => startGoogleLogin();
-    const nodes = [btn];
-    if (!ai.headless) {
-      const codeBtn = h("button", { type: "button", className: "act quiet", style: "margin-right:10px" }, "Use sign-in link");
-      codeBtn.onclick = () => startGoogleLogin(true);
-      nodes.push(codeBtn);
+function providerRow(p, busy) {
+  const pick = h("input", { type: "radio", name: "ai", checked: p.chosen, disabled: busy });
+  pick.onchange = () => chooseAi(p.id);
+  const buttons = [];
+  const add = (label, noBrowser, quiet) => {
+    const button = h("button", { type: "button", className: quiet ? "act quiet" : "act", disabled: busy }, label);
+    button.onclick = () => startLogin(p.id, noBrowser);
+    buttons.push(button);
+  };
+  if (p.id === "antigravity" && !p.installed) add("Set up and Sign in with Google", null);
+  else if (p.installed && p.label !== "Claude API") {
+    if (p.logged_in) add("Sign in again", null, true);
+    else {
+      add(p.id === "claude" ? "Sign in with Claude" : "Sign in with Google", null);
+      if (p.id === "antigravity" && !state.ai.headless) add("Use sign-in link", true, true);
     }
-    if (ai.offer_google) nodes.push(`Using ${ai.label} for now. Sign in with Google to use Antigravity.`);
-    else nodes.push(compact ? "Sign in with your Google Account to draft replacements." : "Sign in with your Google Account to turn on AI triage and drafting.");
-    if (errorMsg) nodes.push(h("p", { className: "now", style: "margin-top:6px" }, errorMsg));
-    return nodes;
   }
-
-  if (ai.logged_in && !compact) {
-    const who = ai.account ? `${ai.label} (${ai.account})` : ai.label;
-    return [`AI ready: ${who}.`];
-  }
-  return [];
+  const signedIn = p.label === "Claude API" ? "Using your API key" : p.account ? `Signed in as ${p.account}` : "Signed in";
+  return h("div", { className: "ai-row" },
+    h("label", { className: "check" }, pick, h("strong", {}, p.name)),
+    h("span", { className: p.logged_in ? "done" : "soft" }, p.logged_in ? signedIn : p.installed ? "Not signed in" : p.id === "claude" ? p.message : "Not set up yet"),
+    h("span", { className: "ai-buttons" }, buttons));
 }
 
-function renderAiBanner(container) {
-  const ai = state.ai;
-  if (!ai) { container.hidden = true; return; }
+function renderAi() {
+  const box = byId("ai");
+  const all = state.ai?.providers || [];
+  box.hidden = !all.length;
   const key = loginStateKey();
-  const nodes = buildLoginNodes(false);
-  if (!nodes.length) {
-    startLoginKey = "";
-    container.hidden = true;
-    return;
-  }
-  container.hidden = false;
-  if (key === startLoginKey) {
-    const line = container.querySelector(".login-status");
-    const msg = (state.ai_login?.running ? state.ai_login.message : state.ai_setup?.running ? state.ai_setup.message : "");
-    if (line && msg) line.textContent = msg;
-    return;
-  }
-  startLoginKey = key;
-  container.replaceChildren(...nodes);
+  if (!all.length || key === aiKey) return;
+  aiKey = key;
+  const busy = Boolean(state.ai_login?.running || state.ai_setup?.running);
+  const error = state.ai_login?.error || state.ai_setup?.error;
+  const inUse = all.find((p) => p.in_use);
+  const instead = state.ai.standing_in_for;
+  byId("ai-title").textContent = !inUse ? "AI for drafting: not signed in"
+    : `AI for drafting: ${inUse.name}` + (instead ? `, because ${instead} isn't signed in` : "");
+  byId("ai-body").replaceChildren(
+    h("div", { role: "radiogroup", ariaLabel: "AI to use first" }, all.map((p) => providerRow(p, busy))),
+    ...(busy ? loginProgress() : []),
+    ...(error ? [h("p", { className: "now", role: "alert" }, error)] : []));
+  // Open it when it needs someone. Closing it is up to them.
+  const needed = busy || !inUse || Boolean(error);
+  if (needed && !aiNeeded) box.open = true;
+  aiNeeded = needed;
 }
 
-async function startGoogleLogin(noBrowser = null) {
-  notify();
-  try {
-    state.ai_login = await call("/api/ai/login", { no_browser: noBrowser, auto_install: true });
-  } catch (error) {
-    notify(error.message);
-  }
-  startLoginKey = "";
+function redrawAi() {
+  aiKey = "";
   render();
   watchJobs();
 }
 
-async function submitGoogleCode(code, loginId, button) {
+async function chooseAi(provider) {
+  notify();
+  try {
+    await call("/api/ai/choose", { provider });
+  } catch (error) {
+    notify(error.message);
+  }
+  aiKey = "";
+  await refresh();
+}
+
+async function startLogin(provider, noBrowser = null) {
+  notify();
+  try {
+    state.ai_login = await call("/api/ai/login", { provider, no_browser: noBrowser, auto_install: true });
+  } catch (error) {
+    notify(error.message);
+  }
+  redrawAi();
+}
+
+async function submitCode(code, loginId, button) {
   notify();
   button.disabled = true;
   try {
@@ -208,12 +199,10 @@ async function submitGoogleCode(code, loginId, button) {
     button.disabled = false;
     return;
   }
-  startLoginKey = "";
-  render();
-  watchJobs();
+  redrawAi();
 }
 
-async function cancelGoogleLogin() {
+async function cancelLogin() {
   notify();
   if (polling) {
     clearInterval(polling);
@@ -223,14 +212,10 @@ async function cancelGoogleLogin() {
   try {
     state.ai_login = await call("/api/ai/login/cancel", { login_id: state.ai_login?.login_id || "" });
     state.ai_setup = { ...state.ai_setup, running: false, error: "" };
-    if (state.ai) {
-      state.ai.login_running = false;
-      state.ai.setup_running = false;
-    }
   } catch (error) {
     notify(error.message);
   }
-  startLoginKey = "";
+  aiKey = "";
   await refresh();
 }
 
@@ -238,7 +223,7 @@ function render() {
   pendingDetailRender = false;
   const busy = state.opening.running;
   byId("start").hidden = busy || Boolean(state.project);
-  renderAiBanner(byId("ai-start"));
+  renderAi();
   byId("working").hidden = !busy;
   byId("working").textContent = busy ? `${state.opening.message}` : "";
   byId("result").hidden = busy || !state.project;
@@ -317,13 +302,9 @@ function draftSection(item) {
     if (draft?.status === "rejected") out.push(h("p", {}, `${draft.reviewer} rejected the last draft: ${draft.reason}`));
     if (!item.draftable) return item.upgraded ? [] : [...out, h("p", {}, "This one needs a person. Follow the step above.")];
     if (!state.can_draft) {
-      const loginBox = buildLoginNodes(true);
-      if (state.ai?.provider === "antigravity" && loginBox.length) {
-        return [...out, h("div", { className: "login-box" }, ...loginBox)];
-      }
-      return [...out, h("p", {}, state.ai?.message || "Drafting needs Antigravity or Claude.")];
+      return [...out, h("p", {}, state.ai?.providers?.length
+        ? "Sign in to Antigravity or Claude at the top of the page to draft a replacement." : state.ai?.message || "AI is turned off.")];
     }
-    if (state.ai?.offer_google) out.push(h("div", { className: "login-box", style: "margin-bottom:12px" }, ...buildLoginNodes(true)));
     return [...out, h("p", { style: "margin-bottom:12px" }, "AI writes the new version and pqshift checks it on a copy. Your code stays as it is until you approve."), ...draftForm(item, "Draft a replacement")];
   }
 
@@ -485,12 +466,11 @@ function watchJobs() {
     const line = byId("progress");
     if (line && now.jobs[selected]) line.textContent = `${now.jobs[selected].message}. This usually takes a minute or two.`;
     for (const el of document.querySelectorAll(".login-status")) {
-      const msg = now.ai_login?.running ? now.ai_login.message : now.ai_setup?.running ? now.ai_setup.message : "";
-      if (msg) el.textContent = msg;
+      if (now.ai_login?.running || now.ai_setup?.running) el.textContent = loginMessage();
     }
 
     const active = document.activeElement;
-    const typingInDetail = active && byId("detail").contains(active) && active.tagName === "INPUT" && active.dataset.role !== "login-code";
+    const typingInDetail = active && byId("detail").contains(active) && active.tagName === "INPUT";
     const typingInCode = active && active.dataset?.role === "login-code";
 
     if (ended || !running(now)) {
@@ -502,11 +482,10 @@ function watchJobs() {
         notify(now.opening.error);
       }
       if (typingInDetail) {
-        if (now.ai_login?.error) notify(now.ai_login.error);
         const fresh = await call("/api/state").catch(() => null);
         if (fresh) {
           state = fresh;
-          renderAiBanner(byId("ai-start"));
+          renderAi();
           byId("queue").replaceChildren(...state.items.map(queueRow));
           renderLog();
           pendingDetailRender = true;
@@ -518,13 +497,7 @@ function watchJobs() {
       return;
     }
 
-    if (prevKey !== nextKey && !typingInCode) {
-      if (typingInDetail) {
-        renderAiBanner(byId("ai-start"));
-      } else {
-        render();
-      }
-    }
+    if (prevKey !== nextKey && !typingInCode) renderAi();
   }, 1000);
 }
 
