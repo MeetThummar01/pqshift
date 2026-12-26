@@ -20,7 +20,18 @@ from pqshift.scanner import Finding, Site
 READY, FAILED, APPROVED, REJECTED = "ready", "failed", "approved", "rejected"
 TESTS = "The project's tests pass"
 _lock = threading.RLock()
-_approve_lock = threading.RLock()
+_approve_locks_guard = threading.Lock()
+_approve_locks: dict[Path, threading.RLock] = {}
+
+
+def _approval_lock(state_dir: Path) -> threading.RLock:
+    key = state_dir.resolve()
+    with _approve_locks_guard:
+        lock = _approve_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _approve_locks[key] = lock
+        return lock
 
 
 class ReviewError(Exception):
@@ -133,7 +144,7 @@ class Reviews:
         source file has changed since then, nothing is written.
         """
         reviewer = _named(reviewer)
-        with _approve_lock:
+        with _approval_lock(self.project.state_dir):
             with _lock:
                 record = self.get(draft_id)
                 if record["status"] != READY:

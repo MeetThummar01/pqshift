@@ -362,3 +362,50 @@ def test_concurrent_reject_during_approve_tests_is_not_overwritten(project, monk
     assert final["status"] == review.REJECTED
     assert final["reason"] == "Wrong info string"
     assert current(tested) == RSA_VAULT
+
+
+def test_different_projects_approve_independently(tmp_path, monkeypatch):
+    import threading
+    from conftest import SETTINGS, VAULT_TEST
+
+    def make_proj(name):
+        root = tmp_path / name
+        (root / "app").mkdir(parents=True)
+        (root / "app/__init__.py").touch()
+        (root / "app/vault.py").write_bytes(RSA_VAULT.encode())
+        (root / "test_vault.py").write_text(VAULT_TEST)
+        (root / "pytest.ini").write_text("[pytest]\npythonpath = .\n")
+        (root / "pqshift.toml").write_text(SETTINGS)
+        proj = config.load(root).with_tests(True)
+        site = scanner.scan(proj)[0]
+        draft = drafter.write_draft(proj, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+        rev = review.Reviews(proj)
+        rec = rev.save(site, RSA_VAULT, draft)
+        return proj, rev, rec
+
+    _, rev_a, rec_a = make_proj("a")
+    _, rev_b, rec_b = make_proj("b")
+
+    a_entered, a_release = threading.Event(), threading.Event()
+    orig_check_tests = checks.check_tests
+
+    def slow_a(copy, folder, command):
+        if "test_a" in str(copy) or (copy / "app/vault.py").exists() and not a_entered.is_set():
+            a_entered.set()
+            a_release.wait(timeout=5.0)
+        return orig_check_tests(copy, folder, command)
+
+    monkeypatch.setattr(checks, "check_tests", slow_a)
+    t = threading.Thread(target=lambda: rev_a.approve(rec_a["id"], "Priya", rec_a["after_sha256"]))
+    t.start()
+    try:
+        assert a_entered.wait(timeout=5.0)
+        t0 = time.monotonic()
+        rev_b.approve(rec_b["id"], "Priya", rec_b["after_sha256"])
+        assert time.monotonic() - t0 < 5.0
+    finally:
+        a_release.set()
+        t.join(timeout=10.0)
+
+    assert rev_a.get(rec_a["id"])["status"] == review.APPROVED
+    assert rev_b.get(rec_b["id"])["status"] == review.APPROVED

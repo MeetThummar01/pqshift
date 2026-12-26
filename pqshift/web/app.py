@@ -209,22 +209,32 @@ def create_app(
                 ai_triage=triage_snap, items=[], jobs={}, log=[], log_intact=True,
             )
         with now._lock:
-            items, listed = [], set()
             ranked = now.ranked
-            latest_map = now.reviews.latest_by_path()
-            for item in ranked:
-                listed.add(item.site.path)
-                items.append(_item(now, item, latest_map.get(item.site.path)))
-            for record in latest_map.values():
-                if record["status"] == review.APPROVED and record["path"] not in listed:
-                    items.append(_clean_item(now, record))
-            entries, intact = now.reviews.history()
-            return jsonify(
-                project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
-                ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
-                can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
-                log=entries[::-1], log_intact=intact, jobs=jobs_snap,
-            )
+            headline = plan.headline(ranked, now.report)
+            aside = _aside(now)
+            note = now.note
+            can_draft = bool(now.ask)
+            project_name = now.project.name
+            run_tests = now.project.run_tests
+            reviews = now.reviews
+            ranked_items = [(item, _item(now, item, None)) for item in ranked]
+
+        latest_map = reviews.latest_by_path()
+        items, listed = [], set()
+        for item, view in ranked_items:
+            listed.add(item.site.path)
+            view["draft"] = _draft_view(latest_map.get(item.site.path))
+            items.append(view)
+        for record in latest_map.values():
+            if record["status"] == review.APPROVED and record["path"] not in listed:
+                items.append(_clean_item(now, record))
+        entries, intact = reviews.history()
+        return jsonify(
+            project=project_name, headline=headline, note=note, opening=opening_snap,
+            ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
+            can_draft=can_draft, run_tests=run_tests, items=items, aside=aside,
+            log=entries[::-1], log_intact=intact, jobs=jobs_snap,
+        )
 
     @app.get("/api/jobs")
     def job_list():
