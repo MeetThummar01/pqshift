@@ -1,0 +1,359 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "sample_bank"
+    },
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "pqshift",
+          "version": "0.1.0"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/audit.py:RSA",
+      "name": "RSA",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "54"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Fix next"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/audit.py",
+            "line": 17,
+            "additionalContext": "key = rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+          },
+          {
+            "location": "bank/audit.py",
+            "line": 26,
+            "additionalContext": "return padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=hashes.SHA256.digest_size)"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/card_vault.py:RSA",
+      "name": "RSA",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "pke"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "67"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Fix next"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/card_vault.py",
+            "line": 15,
+            "additionalContext": "key = rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+          },
+          {
+            "location": "bank/card_vault.py",
+            "line": 24,
+            "additionalContext": "return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/interbank.py:ECC",
+      "name": "ECC",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "83"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Fix now"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/interbank.py",
+            "line": 31,
+            "additionalContext": "private_key = ec.generate_private_key(ec.SECP256R1())"
+          },
+          {
+            "location": "bank/interbank.py",
+            "line": 38,
+            "additionalContext": "private_key = ec.generate_private_key(ec.SECP256R1())"
+          },
+          {
+            "location": "bank/interbank.py",
+            "line": 40,
+            "additionalContext": "return reply, _derive(private_key.exchange(ec.ECDH(), peer), message, reply)"
+          },
+          {
+            "location": "bank/interbank.py",
+            "line": 46,
+            "additionalContext": "return _derive(state.exchange(ec.ECDH(), peer), _public_bytes(state), reply)"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/kyc.py:RSA",
+      "name": "RSA",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "pke"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "98"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Fix now"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/kyc.py",
+            "line": 18,
+            "additionalContext": "key = rsa.generate_private_key(public_exponent=65537, key_size=3072)"
+          },
+          {
+            "location": "bank/kyc.py",
+            "line": 27,
+            "additionalContext": "return padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None)"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/payments.py:ECC",
+      "name": "ECC",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "70"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Fix next"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/payments.py",
+            "line": 15,
+            "additionalContext": "return ec.generate_private_key(ec.SECP256R1()).private_bytes("
+          },
+          {
+            "location": "bank/payments.py",
+            "line": 30,
+            "additionalContext": "signature = private_key.sign(canonical(instruction), ec.ECDSA(hashes.SHA256()))"
+          },
+          {
+            "location": "bank/payments.py",
+            "line": 43,
+            "additionalContext": "ec.ECDSA(hashes.SHA256()),"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/sessions.py:RSA",
+      "name": "RSA",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "40"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Plan"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/sessions.py",
+            "line": 14,
+            "additionalContext": "ALG = \"RS256\""
+          },
+          {
+            "location": "bank/sessions.py",
+            "line": 19,
+            "additionalContext": "key = rsa.generate_private_key(public_exponent=65537, key_size=2048)"
+          },
+          {
+            "location": "bank/sessions.py",
+            "line": 38,
+            "additionalContext": "f\"{header}.{claims}\".encode(), padding.PKCS1v15(), hashes.SHA256()"
+          },
+          {
+            "location": "bank/sessions.py",
+            "line": 51,
+            "additionalContext": "unb64(signature), f\"{header}.{claims}\".encode(), padding.PKCS1v15(), hashes.SHA256()"
+          }
+        ]
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "bank/statements.py:ECC",
+      "name": "ECC",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree"
+        }
+      },
+      "properties": [
+        {
+          "name": "pqshift:score",
+          "value": "64"
+        },
+        {
+          "name": "pqshift:band",
+          "value": "Fix next"
+        },
+        {
+          "name": "pqshift:action",
+          "value": "Fix in code"
+        },
+        {
+          "name": "pqshift:upgraded",
+          "value": "false"
+        }
+      ],
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "bank/statements.py",
+            "line": 19,
+            "additionalContext": "return ec.generate_private_key(ec.SECP256R1()).private_bytes("
+          },
+          {
+            "location": "bank/statements.py",
+            "line": 38,
+            "additionalContext": "ephemeral = ec.generate_private_key(ec.SECP256R1())"
+          },
+          {
+            "location": "bank/statements.py",
+            "line": 39,
+            "additionalContext": "key = _derive(ephemeral.exchange(ec.ECDH(), archive_key))"
+          },
+          {
+            "location": "bank/statements.py",
+            "line": 67,
+            "additionalContext": "key = _derive(private_key.exchange(ec.ECDH(), ephemeral))"
+          }
+        ]
+      }
+    }
+  ]
+}
