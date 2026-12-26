@@ -5,10 +5,10 @@ import threading
 from collections.abc import Callable
 from datetime import date
 
-from pqshift import ai as ai_mod, checks, drafter, migrate, milestones, plan, ranking, review, scanner, target, triage
+from pqshift import ai as ai_mod, checks, drafter, migrate, milestones, plan, ranking, review, scanner, signing, target, triage
 
 ERRORS = (
-    target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, target.config.ConfigError,
+    target.TargetError, ai_mod.AIError, scanner.ScanError, drafter.DraftError, review.ReviewError, signing.SigningError, target.config.ConfigError,
 )
 Progress = Callable[[str], None]
 

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from difflib import unified_diff
 from pathlib import Path
 
-from pqshift import checks, migrate
+from pqshift import checks, migrate, signing
 from pqshift.checks import Edit
 from pqshift.config import Project
 from pqshift.drafter import Draft
@@ -207,6 +207,12 @@ class Reviews:
         source file has changed since then, nothing is written.
         """
         reviewer = _named(reviewer)
+        private_key = signing.load_private_key(reviewer)
+        if self.project.policy.require_signed_approval and private_key is None:
+            raise ReviewError(
+                f"Signed approvals are required, but {reviewer} has no signing key. "
+                f"Run: pqshift keygen --name {reviewer!r}"
+            )
         with _approval_lock(self.project.state_dir):
             with _lock:
                 record = self.get(draft_id)
@@ -266,21 +272,29 @@ class Reviews:
                 else:
                     targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
                     targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
+                original_record = dict(record)
                 written: list[tuple[Path, str]] = []
+                record_written = False
                 try:
                     for dest, original, updated in targets:
                         _replace(dest, updated)
                         written.append((dest, original))
+                    record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
+                    self._write(record)
+                    record_written = True
+                    self._log("approved and applied", record, by=reviewer, signing_key=private_key)
                 except OSError as error:
                     for dest, original in reversed(written):
                         try:
                             _replace(dest, original)
                         except OSError:
                             pass
+                    if record_written:
+                        try:
+                            self._write(original_record)
+                        except OSError:
+                            pass
                     raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
-                record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
-                self._write(record)
-                self._log("approved and applied", record, by=reviewer)
                 return record
 
     def _unchanged(self, record: dict, problem: str) -> None:
@@ -298,18 +312,21 @@ class Reviews:
         reviewer, reason = _named(reviewer), reason.strip()
         if not reason:
             raise ReviewError("Say why, so the next draft can fix it.")
+        private_key = signing.load_private_key(reviewer)
         with _lock, _file_lock(self.log_path.with_suffix(".lock")):
             record = self.get(draft_id)
             if record["status"] not in (READY, FAILED):
                 raise ReviewError(f"This draft is already {record['status']}.")
             record |= {"status": REJECTED, "decided": _now(), "reviewer": reviewer, "reason": reason}
             self._write(record)
-            self._log("rejected", record, by=reviewer, reason=reason)
+            self._log("rejected", record, by=reviewer, reason=reason, signing_key=private_key)
         return record
 
     # Log. Each line holds the hash of the line before it, so an edit breaks the chain.
 
-    def _log(self, event: str, record: dict, by: str, **extra) -> None:
+    def _log(self, event: str, record: dict, by: str, signing_key=None, **extra) -> None:
+        if {"signature", "public_key", "sig_alg"} & set(extra):
+            raise ReviewError("Reserved signature field in log entry.")
         with _lock, _file_lock(self.log_path.with_suffix(".lock")):
             lines = self._log_lines()
             entry = {
@@ -317,9 +334,11 @@ class Reviews:
                 "before_sha256": digest(record["before"]), "after_sha256": record["after_sha256"],
                 **extra, "previous": digest(lines[-1]) if lines else "",
             }
+            if signing_key is not None:
+                entry = signing.sign_entry(entry, signing_key)
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with self.log_path.open("a", encoding="utf-8", newline="\n") as file:
-                file.write(json.dumps(entry, sort_keys=True) + "\n")
+                file.write(json.dumps(entry, sort_keys=True, allow_nan=False) + "\n")
             self._log_sig = None
 
     def _refresh_log_cache(self) -> None:
@@ -335,14 +354,16 @@ class Reviews:
         previous, entries, intact = "", [], True
         for line in lines:
             try:
-                entry = json.loads(line)
+                entry = _strict_json_loads(line)
                 if not isinstance(entry, dict) or "previous" not in entry:
                     intact = False
                     continue
             except ValueError:
                 intact = False
                 continue
-            intact = intact and entry["previous"] == previous
+            sig_status = signing.verify_entry(entry)
+            entry["signature_status"] = sig_status
+            intact = intact and entry["previous"] == previous and sig_status != signing.INVALID
             previous = digest(line)
             entries.append(entry)
         self._log_sig = sig
@@ -355,18 +376,30 @@ class Reviews:
             return list(self._log_lines_cache)
 
     def history(self) -> tuple[list[dict], bool]:
-        """Return log entries, oldest first, and whether the chain is unbroken."""
+        """Return log entries, oldest first, and whether the chain and signatures are intact."""
         with _lock:
             self._refresh_log_cache()
             entries, intact = self._history_cache
             return list(entries), intact
 
 
+def _strict_json_loads(line: str):
+    def no_dups(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    return json.loads(line, object_pairs_hook=no_dups)
+
+
 def _named(reviewer: str) -> str:
-    reviewer = reviewer.strip()
-    if not reviewer:
-        raise ReviewError("Enter the reviewer's name.")
-    return reviewer
+    try:
+        return signing.normalize_name(reviewer)
+    except signing.SigningError as error:
+        raise ReviewError(str(error)) from None
 
 
 def _safe_target(root: Path, rel: str) -> Path:

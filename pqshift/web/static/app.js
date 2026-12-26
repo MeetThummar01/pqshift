@@ -442,9 +442,18 @@ function renderMilestones() {
 }
 
 function renderLog() {
+  const sigLabels = { valid: ["Signed", "done"], invalid: ["Invalid signature", "now"], unsigned: ["Unsigned", "soft"] };
   byId("log-title").textContent = state.log_intact === false ? "Decision log. Warning: someone has edited it." : `Decision log (${state.log.length})`;
-  byId("log").replaceChildren(...state.log.map((e) =>
-    h("tr", {}, h("td", {}, when(e.time)), h("td", {}, e.event), h("td", {}, e.path), h("td", {}, e.by), h("td", {}, e.reason || ""))));
+  byId("log").replaceChildren(...state.log.map((e) => {
+    const [label, cls] = sigLabels[e.signature_status] || sigLabels.unsigned;
+    return h("tr", {},
+      h("td", {}, when(e.time)),
+      h("td", {}, e.event),
+      h("td", {}, e.path),
+      h("td", {}, e.by),
+      h("td", { className: cls }, label),
+      h("td", {}, e.reason || ""));
+  }));
 }
 
 // While a scan or a draft runs, update its progress line. Redraw fully only when a phase shifts or a job ends,
