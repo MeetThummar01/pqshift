@@ -433,13 +433,14 @@ def _connections(report: Report, found: list[platform.Runtime]) -> None:
         )
 
 
-def rescan(project: Project, report: Report, path: str) -> None:
+def rescan(project: Project, report: Report, path: str, findings: list[Finding] | None = None) -> None:
     """Refresh one file after a change was applied to it."""
     for group in (report.sites, report.waiting, report.leave):
         group[:] = [site for site in group if site.path != path]
     report.done[:] = [done for done in report.done if done.file != path]
     text = (project.root / path).read_bytes().decode("utf-8", errors="replace")
-    site = _site(path, findings_in(project.root, path), text)
+    found = findings_in(project.root, path) if findings is None else findings
+    site = _site(path, found, text)
     if site:
         _file_away(report, site)
     if VERSION_FILE.search(path):

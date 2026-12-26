@@ -130,10 +130,12 @@ class Workspace:
         return self.reviews.save(found, before, result, kind="migration", source_path=path)
 
     def approve(self, draft_id: str, reviewer: str, seen_sha256: str) -> dict:
+        record = self.reviews.approve(draft_id, reviewer, seen_sha256)
+        paths = [] if record.get("kind") == "migration" else [record["path"], *(edit["path"] for edit in record.get("edits", []))]
+        rescanned = {path: scanner.findings_in(self.project.root, path) for path in paths}
         with self._lock:
-            record = self.reviews.approve(draft_id, reviewer, seen_sha256)
-            for path in (record["path"], *(edit["path"] for edit in record.get("edits", []))):
-                scanner.rescan(self.project, self.report, path)
+            for path in paths:
+                scanner.rescan(self.project, self.report, path, findings=rescanned[path])
             for site in self.report.sites:
                 site.step = site.step or triage.default_step(site, self.project)
             return record

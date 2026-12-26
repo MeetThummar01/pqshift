@@ -24,6 +24,18 @@ READY, FAILED, APPROVED, REJECTED = "ready", "failed", "approved", "rejected"
 TESTS = "The project's tests pass"
 _lock = threading.RLock()
 _held_file_locks = threading.local()
+_approve_locks_guard = threading.Lock()
+_approve_locks: dict[Path, threading.RLock] = {}
+
+
+def _approval_lock(state_dir: Path) -> threading.RLock:
+    key = state_dir.resolve()
+    with _approve_locks_guard:
+        lock = _approve_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _approve_locks[key] = lock
+        return lock
 
 
 class ReviewError(Exception):
@@ -116,7 +128,8 @@ class Reviews:
         path = self.drafts_dir / f"{draft_id}.json"
         if not re.fullmatch(r"[0-9a-f-]+", draft_id) or not path.is_file():
             raise ReviewError(f"There is no draft {draft_id}.")
-        return json.loads(path.read_text(encoding="utf-8"))
+        with _lock:
+            return json.loads(path.read_text(encoding="utf-8"))
 
     def latest(self, path: str) -> dict | None:
         """Return the newest draft for a source file."""
@@ -194,55 +207,81 @@ class Reviews:
         source file has changed since then, nothing is written.
         """
         reviewer = _named(reviewer)
-        with _lock:
-            record = self.get(draft_id)
-            if record["status"] != READY:
-                raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
-            if not fingerprint(record) == record["after_sha256"] == seen_sha256:
-                raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
-            self._unchanged(record, "has changed since this draft was written")
+        with _approval_lock(self.project.state_dir):
+            with _lock:
+                record = self.get(draft_id)
+                if record["status"] != READY:
+                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                if not fingerprint(record) == record["after_sha256"] == seen_sha256:
+                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+                self._unchanged(record, "has changed since this draft was written")
 
-            # Other files may have changed since the draft was tested, so test it again.
-            if record.get("kind") == "migration":
-                edits = ()
-                results = migrate.run_checks(self.project, record.get("source_path") or record["path"], record["after"])
-            else:
-                edits = tuple(Edit(**edit) for edit in record.get("edits", []))
+                phase1_key = (
+                    record["path"],
+                    record.get("kind", "upgrade"),
+                    record.get("source_path", ""),
+                    record["before"],
+                    record.get("tested"),
+                )
+                kind = record.get("kind", "upgrade")
+                source_path = record.get("source_path") or record["path"]
+                edits = () if kind == "migration" else tuple(Edit(**edit) for edit in record.get("edits", []))
                 findings = [Finding(record["path"], 1, rule, "", "", "info", "", "") for rule in record.get("rules", [])]
                 site = Site(record["path"], findings, record["algorithms"], record["roles"], connection=record.get("connection", False))
                 project = self.project.with_tests(record.get("tested", self.project.run_tests))
-                results = checks.run_all(project, site, record["before"], record["after"], edits)
-            record["checks"] = [asdict(check) for check in results]
-            if results[-1].passed is False:
-                record["status"] = FAILED
-                self._write(record)
-                self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
-                raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
-            self._unchanged(record, "changed while the checks ran")
+                before, after = record["before"], record["after"]
 
-            if record.get("kind") == "migration":
-                dest = _safe_target(self.project.state_dir, record["path"])
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                targets = [(dest, record["before"], record["after"])]
+            # Run checks outside _lock so state reads and rejections are not blocked by slow test suites.
+            if kind == "migration":
+                results = migrate.run_checks(self.project, source_path, after)
             else:
-                targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
-                targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
-            written: list[tuple[Path, str]] = []
-            try:
-                for dest, original, updated in targets:
-                    _replace(dest, updated)
-                    written.append((dest, original))
-            except OSError as error:
-                for dest, original in reversed(written):
-                    try:
-                        _replace(dest, original)
-                    except OSError:
-                        pass
-                raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
-            record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
-            self._write(record)
-            self._log("approved and applied", record, by=reviewer)
-        return record
+                results = checks.run_all(project, site, before, after, edits)
+
+            with _lock:
+                record = self.get(draft_id)
+                if record["status"] != READY:
+                    raise ReviewError(f"This draft is {record['status']}, so it can't be approved.")
+                current_key = (
+                    record["path"],
+                    record.get("kind", "upgrade"),
+                    record.get("source_path", ""),
+                    record["before"],
+                    record.get("tested"),
+                )
+                if not fingerprint(record) == record["after_sha256"] == seen_sha256 or current_key != phase1_key:
+                    raise ReviewError("The draft is not the one you reviewed. Reload and read it again.")
+
+                record["checks"] = [asdict(check) for check in results]
+                if results[-1].passed is False:
+                    record["status"] = FAILED
+                    self._write(record)
+                    self._log("approval blocked", record, by=reviewer, reason=results[-1].name)
+                    raise ReviewError(f"Nothing was changed. This check now fails: {results[-1].name}.")
+                self._unchanged(record, "changed while the checks ran")
+
+                if kind == "migration":
+                    dest = _safe_target(self.project.state_dir, record["path"])
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    targets = [(dest, record["before"], record["after"])]
+                else:
+                    targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
+                    targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
+                written: list[tuple[Path, str]] = []
+                try:
+                    for dest, original, updated in targets:
+                        _replace(dest, updated)
+                        written.append((dest, original))
+                except OSError as error:
+                    for dest, original in reversed(written):
+                        try:
+                            _replace(dest, original)
+                        except OSError:
+                            pass
+                    raise ReviewError(f"Could not write changes: {error.strerror or error}.") from None
+                record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
+                self._write(record)
+                self._log("approved and applied", record, by=reviewer)
+                return record
 
     def _unchanged(self, record: dict, problem: str) -> None:
         if record.get("kind") == "migration":

@@ -72,6 +72,7 @@ def create_app(
     active_setup: dict[str, bool] = {"cancelled": False}
     ai_cached: dict[str, ai_mod.AIStatus | None] = {"status": None}
     state_cache: dict[str, object] = {"key": None, "body": None}
+    approvals: dict[str, int] = {"count": 0}
     lock = threading.RLock()
 
     def current_ai(refresh: bool = False) -> dict:
@@ -115,6 +116,8 @@ def create_app(
                 raise review.ReviewError("Antigravity setup, sign-in, or triage is in progress. Finish that first, then open a project.")
             if any(job["running"] for job in jobs.values()):
                 raise review.ReviewError("AI is still writing a draft. Wait for it, then open another project.")
+            if approvals["count"] > 0:
+                raise review.ReviewError("An approval is in progress. Wait for it, then open another project.")
             opening.update(running=True, message="Starting", error="", target=link)
         threading.Thread(target=_open, args=(link,), daemon=True).start()
 
@@ -224,27 +227,39 @@ def create_app(
                 tuple(sorted(login_snap.items())),
                 tuple(sorted(triage_snap.items())),
             )
-            if state_cache["key"] == cache_key and state_cache["body"] is not None:
-                return app.response_class(state_cache["body"], mimetype="application/json")
-            items, listed = [], set()
+            with lock:
+                if state_cache["key"] == cache_key and state_cache["body"] is not None:
+                    return app.response_class(state_cache["body"], mimetype="application/json")
             ranked = now.ranked
-            latest_map = now.reviews.latest_by_path()
-            for item in ranked:
-                listed.add(item.site.path)
-                items.append(_item(now, item, latest_map.get(item.site.path)))
-            for record in latest_map.values():
-                if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
-                    items.append(_clean_item(now, record))
-            entries, intact = now.reviews.history()
-            resp = jsonify(
-                project=now.project.name, headline=plan.headline(ranked, now.report), note=now.note, opening=opening_snap,
-                ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
-                can_draft=bool(now.ask), run_tests=now.project.run_tests, items=items, aside=_aside(now),
-                log=entries[::-1], log_intact=intact, jobs=jobs_snap,
-            )
+            headline = plan.headline(ranked, now.report)
+            aside = _aside(now)
+            note = now.note
+            can_draft = bool(now.ask)
+            project_name = now.project.name
+            run_tests = now.project.run_tests
+            reviews = now.reviews
+            ranked_items = [(item, _item(now, item, None)) for item in ranked]
+
+        latest_map = reviews.latest_by_path()
+        items, listed = [], set()
+        for item, view in ranked_items:
+            listed.add(item.site.path)
+            view["draft"] = _draft_view(latest_map.get(item.site.path))
+            items.append(view)
+        for record in latest_map.values():
+            if record["status"] == review.APPROVED and record.get("kind", "upgrade") != "migration" and record["path"] not in listed:
+                items.append(_clean_item(now, record))
+        entries, intact = reviews.history()
+        resp = jsonify(
+            project=project_name, headline=headline, note=note, opening=opening_snap,
+            ai=ai_info, ai_setup=setup_snap, ai_login=login_snap, ai_triage=triage_snap,
+            can_draft=can_draft, run_tests=run_tests, items=items, aside=aside,
+            log=entries[::-1], log_intact=intact, jobs=jobs_snap,
+        )
+        with lock:
             state_cache["key"] = cache_key
             state_cache["body"] = resp.get_data()
-            return resp
+        return resp
 
     @app.get("/api/jobs")
     def job_list():
@@ -574,7 +589,17 @@ def create_app(
 
     @app.post("/api/approve")
     def approve():
-        space().approve(_field("draft"), _field("reviewer"), _field("sha256"))
+        draft_id, reviewer, sha256 = _field("draft"), _field("reviewer"), _field("sha256")
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is running. Wait for it to finish.")
+            now = space()
+            approvals["count"] += 1
+        try:
+            now.approve(draft_id, reviewer, sha256)
+        finally:
+            with lock:
+                approvals["count"] -= 1
         return jsonify(ok=True)
 
     @app.post("/api/reject")
