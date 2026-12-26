@@ -53,6 +53,9 @@ The same workflow runs in a terminal:
 uv run pqshift setup
 uv run pqshift login
 uv run pqshift scan <target>
+uv run pqshift scan <target> --fail-on fix-now
+uv run pqshift export <target> --format cyclonedx --ai off -o cbom.json
+uv run pqshift export <target> --format sarif --ai off -o pqshift.sarif
 uv run pqshift plan <target> -o plan.md
 uv run pqshift draft <target> --top 3 --run-tests
 uv run pqshift show <target> <draft-id>
@@ -64,6 +67,29 @@ uv run pqshift log <target>
 ```
 
 For GitHub targets, pqshift clones into `~/.pqshift/repos` and stores state outside the clone so target repositories cannot ship pre-approved drafts or tamper with the log.
+
+## Run in GitHub Actions
+
+```yaml
+name: pqshift
+on: [pull_request]
+jobs:
+  pqc-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run pqshift export . --format sarif --ai off -o pqshift.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: pqshift.sarif
+      - run: uv run pqshift scan . --ai off --fail-on fix-now
+```
 
 ## How it works
 
