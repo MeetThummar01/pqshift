@@ -33,6 +33,7 @@ from pqshift.ai import AIError, AIStatus, AuthRequiredError, Question, Reply
 
 STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB so large JSON-RPC file payloads never overrun 64 KiB
 PROBE_TIMEOUT = 10.0
+START_TIMEOUT = 45.0  # the first start after a container rebuild takes more than 10 s
 PROMPT_TIMEOUT = 900.0
 DOWNLOAD_TIMEOUT = 30.0
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB
@@ -653,10 +654,10 @@ async def _probe_async(exe: str) -> AIStatus:
                             client_capabilities=s.ClientCapabilities(fs=None, terminal=False, auth=None),
                             client_info=s.Implementation(name="pqshift", version="0.1.0"),
                         ),
-                        timeout=PROBE_TIMEOUT,
+                        timeout=START_TIMEOUT,
                     )
                     try:
-                        auth = await asyncio.wait_for(conn.auth_status(), timeout=PROBE_TIMEOUT)
+                        auth = await asyncio.wait_for(conn.auth_status(), timeout=START_TIMEOUT)
                         if auth.state in ("authenticated", "not_required"):
                             return AIStatus("antigravity", "Antigravity (Google)", True, True, account=_account_label(auth))
                         if auth.state == "unauthenticated":
@@ -674,7 +675,7 @@ async def _probe_async(exe: str) -> AIStatus:
                             raise
                     # Fallback if agent does not implement auth/status: test session creation.
                     try:
-                        await asyncio.wait_for(conn.new_session(cwd=temp_dir, mcp_servers=[]), timeout=PROBE_TIMEOUT)
+                        await asyncio.wait_for(conn.new_session(cwd=temp_dir, mcp_servers=[]), timeout=START_TIMEOUT)
                         return AIStatus("antigravity", "Antigravity (Google)", True, True)
                     except acp.RequestError as error:
                         if error.code == -32000:
@@ -1231,7 +1232,7 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
                             client_capabilities=s.ClientCapabilities(fs=None, terminal=False, auth=None),
                             client_info=s.Implementation(name="pqshift", version="0.1.0"),
                         ),
-                        timeout=PROBE_TIMEOUT,
+                        timeout=START_TIMEOUT,
                     )
                     supports_sys = bool(getattr(getattr(init.agent_capabilities, "session_capabilities", None), "system_prompt", None))
                     session_kwargs: dict[str, Any] = {"cwd": temp_dir, "mcp_servers": []}
@@ -1241,7 +1242,7 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
                             content=[s.TextContentBlock(type="text", text=question.system)],
                         )
                     try:
-                        session = await asyncio.wait_for(conn.new_session(**session_kwargs), timeout=PROBE_TIMEOUT)
+                        session = await asyncio.wait_for(conn.new_session(**session_kwargs), timeout=START_TIMEOUT)
                     except acp.RequestError as error:
                         if error.code == -32000:
                             raise AuthRequiredError("Sign in with your Google Account on the page, or use the command pqshift login.") from error

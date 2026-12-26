@@ -229,6 +229,12 @@ def test_antigravity_probe_and_choose_states(tmp_path, monkeypatch):
     assert st4.installed and st4.logged_in and st4.account == ""
 
 
+def test_a_slow_first_start_is_not_read_as_signed_out(tmp_path, monkeypatch):
+    _install_fake_agy(tmp_path, monkeypatch, mode="hang_init")  # answers after 5 seconds
+    monkeypatch.setattr(antigravity, "PROBE_TIMEOUT", 0.3)
+    assert antigravity.probe().logged_in
+
+
 def test_antigravity_extract_json_prose_and_browser_url_handling():
     assert antigravity._extract_json('Here {not json} is the answer:\n```json\n{"a": 1}\n```') == {"a": 1}
     assert antigravity._extract_json('Note {info} then {"b": 2}') == {"b": 2}
@@ -301,7 +307,7 @@ def test_antigravity_acp_isolation_models_and_repair(tmp_path, monkeypatch):
 
     # Handshake timeout turns into a clear AIError rather than blank OSError
     monkeypatch.setenv("FAKE_ACP_MODE", "hang_init")
-    monkeypatch.setattr(antigravity, "PROBE_TIMEOUT", 0.3)
+    monkeypatch.setattr(antigravity, "START_TIMEOUT", 0.3)
     with pytest.raises(ai.AIError, match="did not start in time"):
         antigravity.ask_antigravity(q_strong)
 
