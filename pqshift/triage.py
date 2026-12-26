@@ -13,7 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from pqshift import languages, ranking, rules
-from pqshift.ai import AIError, Ask, AuthRequiredError, Question
+from pqshift.ai import AIError, Ask, Question
 from pqshift.config import EXPOSURES, SENSITIVITIES, Asset, Project
 from pqshift.scanner import Report, Site
 
@@ -168,8 +168,6 @@ def describe(
             try:
                 for path, entry in future.result().items():
                     cache[keys[path]] = entry
-            except AuthRequiredError:
-                raise
             except AIError as error:
                 problems.append(str(error))
             finished += len(batch)

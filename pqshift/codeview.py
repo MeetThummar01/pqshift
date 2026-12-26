@@ -36,6 +36,7 @@ class Use:
     name: str
     scope: str  # dotted name of the function or class around it, or "" at the top level
     called: bool = False  # False for a type hint such as `-> padding.OAEP`
+    type_only: bool = False  # True only in a type hint or an isinstance check, where nothing can run
 
     @property
     def family(self) -> str:
@@ -51,6 +52,7 @@ class _Reader(ast.NodeVisitor):
         self.roles: set[str] = set()
         self.scope: list[str] = []
         self.calls: set[int] = set()
+        self.type_positions: set[int] = set()
 
     def visit_ImportFrom(self, node):
         for item in node.names:
@@ -70,12 +72,29 @@ class _Reader(ast.NodeVisitor):
             if module in CLASSICAL_MODULES and item.asname:
                 self.modules[item.asname] = module
 
+    def _type_position(self, node):
+        if node is not None:
+            self.type_positions.update(id(part) for part in ast.walk(node))
+
     def _scoped(self, node):
+        self._type_position(getattr(node, "returns", None))
         self.scope.append(node.name)
         self.generic_visit(node)
         self.scope.pop()
 
     visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped
+
+    def visit_arg(self, node):
+        self._type_position(node.annotation)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        self._type_position(node.annotation)
+        self.generic_visit(node)
+
+    def visit_MatchClass(self, node):
+        self._type_position(node.cls)
+        self.generic_visit(node)
 
     def _resolve(self, node) -> tuple[str, str] | None:
         if isinstance(node, ast.Name):
@@ -100,7 +119,9 @@ class _Reader(ast.NodeVisitor):
     def _record(self, node):
         found = self._resolve(node)
         if found:
-            self.uses.append(Use(node.lineno, *found, ".".join(self.scope), id(node) in self.calls))
+            called = id(node) in self.calls
+            type_only = id(node) in self.type_positions and not called
+            self.uses.append(Use(node.lineno, *found, ".".join(self.scope), called, type_only))
             role = NAME_ROLE.get(found) or MODULE_ROLE.get(found[0])
             if role:
                 self.roles.add(role)
@@ -115,6 +136,8 @@ class _Reader(ast.NodeVisitor):
 
     def visit_Call(self, node):
         self.calls.add(id(node.func))
+        if isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass") and len(node.args) == 2:
+            self._type_position(node.args[1])
         # PKCS#1 v1.5 padding is used for both jobs, so the method it is passed to decides.
         if isinstance(node.func, ast.Attribute):
             role = {"sign": SIGNS, "verify": SIGNS, "encrypt": ENCRYPTS, "decrypt": ENCRYPTS}.get(
@@ -138,7 +161,9 @@ def read(source: str) -> tuple[list[Use], set[str]]:
         elif isinstance(node, ast.Import):
             reader.visit_Import(node)
     reader.visit(tree)
-    unique = {(u.line, u.module, u.name): u for u in reader.uses}
+    # When one line mentions a name twice, keep the mention that can run.
+    ordered = sorted(reader.uses, key=lambda u: (u.called, not u.type_only))
+    unique = {(u.line, u.module, u.name): u for u in ordered}
     return sorted(unique.values(), key=lambda u: u.line), reader.roles
 
 

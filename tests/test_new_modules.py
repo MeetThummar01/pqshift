@@ -318,3 +318,15 @@ def test_cli_supports_no_run_tests_flag(project, monkeypatch):
     monkeypatch.setattr(cli, "_draft", lambda space, args: seen.update(run_tests=args.run_tests) or 0)
     assert cli.main(["draft", str(project.root), "app/vault.py", "--no-run-tests", "--ai", "off"]) == 0
     assert seen["run_tests"] is False
+
+
+def test_expired_sign_in_during_triage_still_opens_the_project(project, monkeypatch):
+    (project.root / "pqshift.toml").write_text('[project]\nsource = ["app"]\n', encoding="utf-8")
+
+    def expired(question):
+        raise ai.AuthRequiredError("Sign in with your Google Account.")
+
+    status = ai.AIStatus("antigravity", "Antigravity (Google)", True, True)
+    monkeypatch.setattr(workspace.ai_mod, "resolve", lambda name="auto": (status, "Antigravity (Google)", expired))
+    space = workspace.Workspace(str(project.root))
+    assert space.ranked and "Sign in with your Google Account." in space.note

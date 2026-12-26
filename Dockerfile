@@ -72,7 +72,7 @@ ARG UID=1000
 ARG GID=1000
 COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /usr/local/bin/uv
 WORKDIR /app
-COPY LICENSE pyproject.toml uv.lock ./
+COPY LICENSE README.md pyproject.toml uv.lock ./
 COPY pqshift ./pqshift
 COPY tests ./tests
 COPY sample_bank ./sample_bank

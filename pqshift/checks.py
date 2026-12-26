@@ -602,7 +602,7 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
     problems = [
         f"line {use.line} still uses {use.module}.{use.name} outside a _legacy_ function"
         for use in uses
-        if use.called and not codeview.is_legacy(use.scope)
+        if not use.type_only and not codeview.is_legacy(use.scope)
     ]
     tree = ast.parse(after)
     for node in ast.walk(tree):
