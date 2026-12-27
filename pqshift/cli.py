@@ -244,6 +244,7 @@ def _export(space: Workspace, args) -> int:
 def _plan(space: Workspace, args) -> int:
     text = space.plan()
     if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8", newline="\n")
         print(f"Wrote {args.output.resolve()}")
     else:

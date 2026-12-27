@@ -223,7 +223,7 @@ def in_legacy(lines: list[str], number: int) -> bool:
     depth = _indent(line)
     for above in reversed(lines[: number - 1]):
         stripped = above.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith(("#", "//", "/*", "*/")) or stripped == "*" or stripped.startswith("* "):
             continue
         if _indent(above) >= depth:
             continue

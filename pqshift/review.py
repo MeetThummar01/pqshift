@@ -288,20 +288,25 @@ class Reviews:
                     targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
                     targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
                 original_record = dict(record)
-                written: list[tuple[Path, str]] = []
+                written: list[tuple[Path, str, bool]] = []
                 record_written = False
                 try:
-                    for dest, original, updated in targets:
-                        _replace(dest, updated)
-                        written.append((dest, original))
-                    record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
-                    self._write(record)
-                    record_written = True
-                    self._log("approved and applied", record, by=reviewer, signing_key=private_key)
-                except OSError as error:
-                    for dest, original in reversed(written):
+                    with _file_lock(self.log_path.with_suffix(".lock")):
+                        for dest, original, updated in targets:
+                            existed = dest.exists()
+                            _replace(dest, updated)
+                            written.append((dest, original, existed))
+                        record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
+                        self._write(record)
+                        record_written = True
+                        self._log("approved and applied", record, by=reviewer, signing_key=private_key)
+                except Exception as error:
+                    for dest, original, existed in reversed(written):
                         try:
-                            _replace(dest, original)
+                            if existed:
+                                _replace(dest, original)
+                            else:
+                                dest.unlink(missing_ok=True)
                         except OSError:
                             pass
                     if record_written:
@@ -309,7 +314,9 @@ class Reviews:
                             self._write(original_record)
                         except OSError:
                             pass
-                    raise ReviewError(f"pqshift cannot write the changes. {error.strerror or error}.") from None
+                    if isinstance(error, OSError):
+                        raise ReviewError(f"pqshift cannot write the changes. {error.strerror or error}.") from None
+                    raise
                 return record
 
     def _unchanged(self, record: dict, problem: str) -> None:

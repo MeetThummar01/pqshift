@@ -393,3 +393,24 @@ def test_readme_documents_migrate_draft():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "migrate-draft" in readme
     assert "migrations/" in readme
+
+
+def test_migration_checks_block_keyword_open_and_sys_modules_and_allow_var_roundtrip(tmp_path):
+    from pqshift import migrate
+
+    bank = _bank_copy(tmp_path)
+    proj = config.load(bank)
+
+    for unsafe in (
+        'import os\nopen(file="/tmp/pwned", mode="w").write("x")\n',
+        'import sys\nsys.modules["os"].system("whoami")\n',
+    ):
+        res = migrate.check_script_safe(proj, "bank/card_vault.py", unsafe)
+        assert not res.passed
+
+    var_roundtrip = GOOD_MIGRATION_SCRIPT.replace(
+        'if vault.reveal(new_record) != plain:\n            raise ValueError("Round-trip verification failed before writing")',
+        'decrypted = vault.reveal(new_record)\n        if decrypted != plain:\n            raise ValueError("Round-trip verification failed before writing")',
+    )
+    assert var_roundtrip != GOOD_MIGRATION_SCRIPT
+    assert migrate.check_script_contract(var_roundtrip).passed

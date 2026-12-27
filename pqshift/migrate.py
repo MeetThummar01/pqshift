@@ -88,12 +88,23 @@ def _literal_write_mode(call: ast.Call) -> bool:
     return mode_node is not None  # non-literal mode is unsafe
 
 
+SAFE_SYS_ATTRS = {"argv", "exit", "stderr", "stdout", "stdin", "version_info", "path"}
+
+
 def check_script_safe(project: Project, source_path: str, code: str) -> Check:
     """Verify via AST that the migration script has no unsafe imports, calls, or stray writes."""
     name = "Migration script uses only safe imports and atomic output write"
     tree = ast.parse(code)
     allowed = SCRIPT_IMPORTS | _local_modules(project, source_path)
     problems: list[str] = []
+    os_attr_parents = {
+        id(n.value) for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "os"
+    }
+    sys_attr_parents = {
+        id(n.value) for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "sys"
+    }
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -101,8 +112,8 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
                 top = item.name.split(".")[0]
                 if top not in allowed:
                     problems.append(f"imports disallowed module {item.name} on line {node.lineno}")
-                if item.name == "os" and item.asname:
-                    problems.append(f"aliases os on line {node.lineno}")
+                if item.name in ("os", "sys") and item.asname:
+                    problems.append(f"aliases {item.name} on line {node.lineno}")
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 problems.append(f"uses relative import on line {node.lineno}")
@@ -115,14 +126,18 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
                 for item in node.names:
                     if item.name not in ("replace", "urandom"):
                         problems.append(f"imports os.{item.name} on line {node.lineno}")
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id == "os":
-            problems.append(f"aliases os on line {node.lineno}")
+            elif mod == "sys":
+                for item in node.names:
+                    if item.name not in SAFE_SYS_ATTRS:
+                        problems.append(f"imports sys.{item.name} on line {node.lineno}")
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in ("os", "sys"):
+            problems.append(f"aliases {node.value.id} on line {node.lineno}")
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 if node.func.id in checks.BANNED_CALLS - {"open"}:
                     problems.append(f"calls {node.func.id}() on line {node.lineno}")
                 elif node.func.id == "open" and _literal_write_mode(node):
-                    target_arg = node.args[0] if node.args else None
+                    target_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "file"), None)
                     if isinstance(target_arg, ast.Constant):
                         problems.append(f"opens hardcoded literal path for writing on line {node.lineno}")
             elif isinstance(node.func, ast.Attribute):
@@ -130,17 +145,29 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
                     if attr not in ("replace", "urandom"):
                         problems.append(f"calls os.{attr}() on line {node.lineno}")
+                elif isinstance(node.func.value, ast.Name) and node.func.value.id == "sys":
+                    if attr not in SAFE_SYS_ATTRS:
+                        problems.append(f"calls sys.{attr}() on line {node.lineno}")
                 elif attr in FORBIDDEN_WRITE_ATTRS:
                     if not (attr == "replace" and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"):
                         if not (attr == "replace" and len(node.args) == 2 and all(isinstance(a, ast.Constant) for a in node.args)):
                             problems.append(f"calls .{attr}() on line {node.lineno}")
                 elif attr == "open" and _literal_write_mode(node):
                     problems.append(f"opens file via .open() in write mode on line {node.lineno}")
+        elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "sys" and node.attr not in SAFE_SYS_ATTRS:
+                problems.append(f"uses sys.{node.attr} on line {node.lineno}")
+            elif isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr not in ("replace", "urandom"):
+                problems.append(f"uses os.{node.attr} on line {node.lineno}")
+            if node.attr.startswith("__"):
+                problems.append(f"uses {node.attr} on line {node.lineno}")
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id in checks.BANNED_CALLS - {"open"}:
                 problems.append(f"references {node.id} on line {node.lineno}")
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-            problems.append(f"uses {node.attr} on line {node.lineno}")
+            elif node.id == "os" and id(node) not in os_attr_parents:
+                problems.append(f"aliases or passes os on line {node.lineno}")
+            elif node.id == "sys" and id(node) not in sys_attr_parents:
+                problems.append(f"aliases or passes sys on line {node.lineno}")
 
     if problems:
         return Check(name, False, "; ".join(problems))
@@ -196,10 +223,26 @@ def check_script_contract(code: str) -> Check:
                     return True
         return False
 
+    read_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _has_read_call(node.value):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    read_vars.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None and isinstance(node.target, ast.Name) and _has_read_call(node.value):
+            read_vars.add(node.target.id)
+        elif isinstance(node, ast.NamedExpr) and _has_read_call(node.value):
+            read_vars.add(node.target.id)
+
+    def _has_read_expr(expr: ast.AST) -> bool:
+        if _has_read_call(expr):
+            return True
+        return any(isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in read_vars for sub in ast.walk(expr))
+
     has_round_trip = any(
         isinstance(node, ast.Compare)
         and any(isinstance(op, (ast.NotEq, ast.Eq)) for op in node.ops)
-        and (_has_read_call(node.left) or any(_has_read_call(c) for c in node.comparators))
+        and (_has_read_expr(node.left) or any(_has_read_expr(c) for c in node.comparators))
         for node in ast.walk(tree)
     )
     if not has_round_trip:

@@ -635,10 +635,17 @@ def create_app(
         if allow is not None and type(allow) is not bool:
             abort(400, "run_tests must be true or false.")
         now = space()
+        with lock:
+            if opening["running"]:
+                raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
+            if ai_triage["running"]:
+                raise review.ReviewError("AI reads files now. Do this again after it is complete.")
         now.site(path)
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
+            if ai_triage["running"]:
+                raise review.ReviewError("AI reads files now. Do this again after it is complete.")
             if jobs.get(path, {}).get("running"):
                 raise review.ReviewError(f"AI already writes new code for {path}.")
             if path in approving:
@@ -683,6 +690,8 @@ def create_app(
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
+            if ai_triage["running"]:
+                raise review.ReviewError("AI reads files now. Do this again after it is complete.")
             now = space()
             approvals["count"] += 1
         path, trail = "", Trail()

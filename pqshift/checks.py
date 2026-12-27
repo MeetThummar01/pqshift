@@ -59,6 +59,22 @@ class Edit:
     after: str
 
 
+def _unannotated_args(args: ast.arguments) -> str:
+    def strip(arg: ast.arg | None) -> ast.arg | None:
+        return None if arg is None else ast.arg(arg=arg.arg, annotation=None, type_comment=None)
+
+    clean = ast.arguments(
+        posonlyargs=[strip(a) for a in args.posonlyargs],
+        args=[strip(a) for a in args.args],
+        vararg=strip(args.vararg),
+        kwonlyargs=[strip(a) for a in args.kwonlyargs],
+        kw_defaults=args.kw_defaults,
+        kwarg=strip(args.kwarg),
+        defaults=args.defaults,
+    )
+    return ast.unparse(clean)
+
+
 def _interface(source: str) -> dict[str, str]:
     """Public functions, classes and constants that other files may rely on."""
     found = {}
@@ -66,7 +82,7 @@ def _interface(source: str) -> dict[str, str]:
     def add(node, prefix=""):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not node.name.startswith("_") or node.name == "__init__":
-                found[prefix + node.name] = ast.unparse(node.args)
+                found[prefix + node.name] = _unannotated_args(node.args)
         elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             found[prefix + node.name] = "class"
             for child in node.body:
@@ -532,7 +548,7 @@ class _PqcUsageAnalyzer:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.expr):
                 self._visit_expr(child, scope, env, class_attrs, self_names, scope_id)
-            elif isinstance(child, ast.stmt):
+            elif isinstance(child, (ast.stmt, ast.ExceptHandler, ast.withitem, ast.match_case)):
                 self._visit_node(child, scope, env, class_attrs, self_names, scope_id, in_class_body)
 
     def _visit_expr(
@@ -580,6 +596,10 @@ class _PqcUsageAnalyzer:
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
                 self._visit_expr(child, scope, env, class_attrs, self_names, scope_id)
+            elif isinstance(child, ast.comprehension):
+                self._visit_expr(child.iter, scope, env, class_attrs, self_names, scope_id)
+                for cond in child.ifs:
+                    self._visit_expr(cond, scope, env, class_attrs, self_names, scope_id)
 
     def has_valid_op(self, ops: set[str], wanted: str) -> bool:
         if wanted in ops or "loaded" in ops:
@@ -648,6 +668,60 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
     return Check(name, True, f"New data uses {' and '.join(needed)}.{tail}")
 
 
+def _python_legacy_only_import(tree: ast.AST, line: int) -> bool:
+    """True if a top-level import on `line` is only referenced inside _legacy_* code (or type hints)."""
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and node.lineno <= line <= (node.end_lineno or node.lineno):
+            for item in node.names:
+                if item.name != "*":
+                    bound.add(item.asname or (item.name.split(".")[0] if isinstance(node, ast.Import) else item.name))
+    if not bound:
+        return False
+    used_legacy = False
+    used_live = False
+
+    def visit(node: ast.AST, in_legacy: bool, in_annotation: bool) -> None:
+        nonlocal used_legacy, used_live
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_legacy = in_legacy or codeview.is_legacy(node.name)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    visit(dec, next_legacy, False)
+                for arg in (*node.args.posonlyargs, *node.args.args, node.args.vararg, *node.args.kwonlyargs, node.args.kwarg):
+                    if arg and arg.annotation:
+                        visit(arg.annotation, next_legacy, True)
+                for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
+                    visit(default, next_legacy, False)
+                if node.returns:
+                    visit(node.returns, next_legacy, True)
+                for stmt in node.body:
+                    visit(stmt, next_legacy, False)
+            else:
+                for dec in node.decorator_list:
+                    visit(dec, next_legacy, False)
+                for base in (*node.bases, *node.keywords):
+                    visit(base, next_legacy, False)
+                for stmt in node.body:
+                    visit(stmt, next_legacy, False)
+            return
+        if isinstance(node, ast.AnnAssign):
+            visit(node.annotation, in_legacy, True)
+            if node.value is not None:
+                visit(node.value, in_legacy, in_annotation)
+            return
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound and not in_annotation:
+            if in_legacy:
+                used_legacy = True
+            else:
+                used_live = True
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_legacy, in_annotation)
+
+    visit(tree, False, False)
+    return used_legacy and not used_live
+
+
 def check_rescan(site: Site, after: str) -> Check:
     name = "The scanner agrees"
     try:
@@ -655,7 +729,14 @@ def check_rescan(site: Site, after: str) -> Check:
     except ScanError as error:
         return Check(name, False, str(error))
     if site.path.endswith(".py"):
-        left = [f for f in findings if not codeview.is_legacy(codeview.scope_at(after, f.line))]
+        tree = ast.parse(after)
+        left = [
+            f for f in findings
+            if not (
+                codeview.is_legacy(codeview.scope_at(after, f.line))
+                or (codeview.is_import(f.snippet) and _python_legacy_only_import(tree, f.line))
+            )
+        ]
     else:
         lines = after.splitlines()
         left = [f for f in findings if not (codeview.in_legacy(lines, f.line) or codeview.is_import(f.snippet))]
@@ -739,9 +820,12 @@ def check_tests(copy: Path, folder: str, command: list[str]) -> Check:
     env = _isolated_env(copy.parent)
     here = copy / folder
     exe_name = Path(command[0]).name.lower()
-    if exe_name.startswith("python"):
+    if exe_name.startswith(("python", "pytest", "py.test")) or ("-m" in command and "pytest" in command):
         # Ensure the copied tree shadows any editable install inside the target's .venv.
-        env["PYTHONPATH"] = str(copy) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        paths = [str(here), str(copy)] if here != copy else [str(copy)]
+        if env.get("PYTHONPATH"):
+            paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(paths)
     if command[0].startswith("gradlew") or command[0].startswith("mvnw"):
         command = [str(here / command[0]), *command[1:]]
     try:
@@ -805,7 +889,7 @@ def run_all(
             ("It is valid Python", lambda: _valid_python(after)),
             (other.CALLABLE, lambda: check_interface(before, after)),
             ("No unexpected imports or calls", lambda: check_safe(before, after)),
-            (other.REPLACED, lambda: check_replacement(project, site, after) if codeview.read(before)[0] else other.check_replacement(site, after)),
+            (other.REPLACED, lambda: check_replacement(project, site, after)),
             ("The scanner agrees", lambda: check_rescan(site, after)),
         ]
     elif languages.of(site.path) is languages.CONFIG:
