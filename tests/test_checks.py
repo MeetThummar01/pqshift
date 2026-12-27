@@ -398,3 +398,71 @@ def test_check_interface_tracks_annotated_constants():
     unchanged = checks.check_interface(before, "ALG: str = 'ML-DSA'\nTIMEOUT: int = 10\ndef f(x): return x\n")
     assert unchanged.passed
     assert "3 public names" in unchanged.detail
+
+
+def test_python_ast_checks_cover_pycryptodome_except_comprehensions_and_type_hints(project, monkeypatch):
+    from pqshift.scanner import Finding
+
+    # 1. PyCryptodome files still run Python AST replacement checks (no regex-only bypass)
+    before_crypto = (
+        "from Crypto.PublicKey import RSA\n"
+        "from Crypto.Cipher import PKCS1_OAEP\n"
+        "def seal(pub_pem: bytes, data: bytes) -> bytes:\n"
+        "    return PKCS1_OAEP.new(RSA.import_key(pub_pem)).encrypt(data)\n"
+    )
+    bad_after = (
+        "from cryptography.hazmat.primitives.asymmetric import mlkem\n"
+        "def seal(pub_pem: bytes, data: bytes) -> bytes:\n"
+        "    _k = mlkem.MLKEM1024PrivateKey.generate()\n"
+        "    return data\n"
+    )
+    crypto_site = Site("app/crypto.py", [Finding("app/crypto.py", 1, "pqshift-pycryptodome", "RSA", "kem", "high", "m", "s")], ["RSA"], ["encryption"])
+    res = checks.run_all(project, crypto_site, before_crypto, bad_after)
+    assert not res[-1].passed and "ML-KEM-1024" in res[-1].detail
+
+    # 2. _PqcUsageAnalyzer traverses except handlers and comprehension iterators
+    except_code = (
+        "from cryptography.hazmat.primitives.asymmetric import mlkem\n"
+        "def open_doc(key: mlkem.MLKEM768PrivateKey, ct: bytes):\n"
+        "    try:\n        pass\n"
+        "    except ValueError:\n        return key.decapsulate(ct)\n"
+    )
+    assert checks.check_replacement(project, SITE, except_code).passed
+    comp_code = (
+        "from cryptography.hazmat.primitives.asymmetric import mlkem\n"
+        "def seal_many():\n"
+        "    pub = mlkem.MLKEM768PrivateKey.generate().public_key()\n"
+        "    return [x for x in [pub.encapsulate()]]\n"
+    )
+    assert checks.check_replacement(project, SITE, comp_code).passed
+
+    # 3. Updating parameter type hints from classical to PQC preserves interface check
+    before_hint = "from cryptography.hazmat.primitives.asymmetric import rsa\ndef seal(key: rsa.RSAPublicKey, data: bytes) -> bytes: ...\n"
+    after_hint = "from cryptography.hazmat.primitives.asymmetric import mlkem\ndef seal(key: mlkem.MLKEM768PublicKey, data: bytes) -> bytes: ...\n"
+    assert checks.check_interface(before_hint, after_hint).passed
+    assert not checks.check_interface(before_hint, "def seal(key, data, extra=1): ...\n").passed
+
+    # 4. check_rescan allows top-level import used only inside _legacy_*, but rejects live use
+    legacy_pycrypto = (
+        "from Crypto.PublicKey import RSA\n"
+        "from Crypto.Cipher import PKCS1_OAEP\n"
+        "from cryptography.hazmat.primitives.asymmetric import mlkem\n"
+        "def seal(pub: mlkem.MLKEM768PublicKey, data: bytes) -> bytes:\n"
+        "    s, ct = pub.encapsulate()\n    return ct\n"
+        "def _legacy_decrypt(priv_pem: bytes, ct: bytes) -> bytes:\n"
+        "    return PKCS1_OAEP.new(RSA.import_key(priv_pem)).decrypt(ct)\n"
+    )
+    assert checks.check_rescan(crypto_site, legacy_pycrypto).passed
+    live_rsa = "import rsa\ndef seal(pub, data):\n    return rsa.encrypt(data, pub)\n"
+    assert not checks.check_rescan(crypto_site, live_rsa).passed
+
+    # 5. check_tests sets PYTHONPATH when command invokes pytest directly
+    seen_env = {}
+
+    def fake_run(cmd, cwd, env, **kw):
+        seen_env.update(env)
+        return type("R", (), {"returncode": 0, "stdout": "1 passed", "stderr": ""})()
+
+    monkeypatch.setattr(checks.subprocess, "run", fake_run)
+    assert checks.check_tests(project.root, ".", ["pytest", "-q"]).passed
+    assert str(project.root) in seen_env.get("PYTHONPATH", "")

@@ -514,3 +514,66 @@ def test_concurrent_processes_keep_log_chain_intact(tmp_path):
     entries, intact = reviews.history()
     assert len(entries) == 60
     assert intact is True
+
+
+def test_approve_rolls_back_on_non_oserror_log_failure_and_plan_creates_parent_dir(saved, tmp_path, monkeypatch):
+    project, reviews, record = saved
+    monkeypatch.setattr(reviews, "_log", lambda *a, **kw: (_ for _ in ()).throw(review.ReviewError("log failure")))
+    with pytest.raises(review.ReviewError, match="log failure"):
+        reviews.approve(record["id"], "Priya", record["after_sha256"])
+    assert current(project) == RSA_VAULT
+    assert reviews.get(record["id"])["status"] == review.READY
+
+    out_plan = tmp_path / "nested" / "dir" / "plan.md"
+    assert cli.main(["plan", str(project.root), "--ai", "off", "-o", str(out_plan)]) == 0
+    assert out_plan.is_file()
+
+
+def test_web_draft_and_approve_block_during_post_login_triage(project, monkeypatch):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(web.antigravity, "find_agy", lambda: "agy")
+    monkeypatch.setattr(
+        web.antigravity,
+        "probe",
+        lambda: ai.AIStatus("antigravity", "Antigravity (Google)", True, False),
+    )
+
+    (project.root / "app" / "extra.py").write_bytes(RSA_VAULT.encode())
+    app = web.create_app(str(project.root), ai="antigravity")
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    assert client.post("/api/open", json={"target": str(project.root)}, headers=headers).status_code == 202
+    for _ in range(200):
+        if not client.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.05)
+
+    # Simulate active post-login triage via a blocking LoginSession -> triage_ai
+    class FakeSession:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def wait(self):
+            return ai.AIStatus("antigravity", "Antigravity (Google)", True, True, account="u@example.com")
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(web.antigravity, "LoginSession", FakeSession)
+    monkeypatch.setattr(web.antigravity, "ask_antigravity", lambda q: (entered.set(), release.wait(timeout=3.0), {"files": []})[2])
+    assert client.post("/api/ai/login", json={}, headers=headers).status_code == 202
+    assert entered.wait(timeout=5.0)
+    try:
+        assert client.post("/api/draft", json={"path": "app/vault.py"}, headers=headers).status_code == 409
+        assert client.post("/api/approve", json={"draft": "x", "reviewer": "Priya", "sha256": "y"}, headers=headers).status_code == 409
+    finally:
+        release.set()
+        for _ in range(200):
+            if not client.get("/api/jobs").get_json()["ai_triage"]["running"]:
+                break
+            time.sleep(0.05)

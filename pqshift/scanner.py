@@ -285,17 +285,27 @@ def _read(root: Path, path: str, size: int) -> _Read:
     return out
 
 
+_STRING_LITERAL = re.compile(r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`')
+_STRING_EXTRA = {"pqshift-algorithm-name", "pqshift-noble-curves", "secp256k1-usage"}
+
+
+def _strip_strings(text: str) -> str:
+    return _STRING_LITERAL.sub(lambda m: '""' + "\n" * m[0].count("\n"), text)
+
+
 def _extra(path: str, text: str) -> list[Finding]:
     found = []
-    clean = _PY_DOCSTRING.sub(lambda m: "\n" * m[0].count("\n"), _strip_block_comments(text)) if path.endswith(".py") else _strip_block_comments(text)
+    no_comments = _strip_comments_for_pqc(path, text)
+    no_strings = _strip_strings(no_comments)
     for rule, suffixes, pattern, algorithm, category, message in rules.EXTRA:
         if path.endswith(suffixes):
-            for match in pattern.finditer(clean):
+            target = no_comments if rule in _STRING_EXTRA else no_strings
+            for match in pattern.finditer(target):
                 start = match.start() + len(match[0]) - len(match[0].lstrip())
-                begin = clean.rfind("\n", 0, start) + 1
-                snippet = clean[begin:].split("\n", 1)[0].strip()[:200]
+                begin = target.rfind("\n", 0, start) + 1
+                snippet = target[begin:].split("\n", 1)[0].strip()[:200]
                 if not rules.COMMENT.match(snippet):
-                    line = clean.count("\n", 0, begin) + 1
+                    line = target.count("\n", 0, begin) + 1
                     found.append(Finding(path, line, rule, algorithm, category, "high" if category == "kem" else "medium", message, snippet))
     return found
 
@@ -318,7 +328,7 @@ def findings_in(root: Path, path: str) -> list[Finding]:
     """Scan one file. Used to check a draft without scanning the whole project again."""
     text = (root / path).read_bytes().decode("utf-8", errors="replace")
     clean_lines = _clean_code_lines(path, text)
-    return _combine([f for f in run_qscan(root, (path,)) if _ours(f, clean_lines)], _extra(path, text), text)
+    return _combine([f for f in run_qscan(root, (path,)) if _ours(f, clean_lines)], _extra(path, text), text, path)
 
 
 def _ours(finding: Finding, clean_lines: list[str] | None = None) -> bool:
@@ -330,8 +340,8 @@ def _ours(finding: Finding, clean_lines: list[str] | None = None) -> bool:
     )
 
 
-def _combine(found: list[Finding], extra: list[Finding], text: str) -> list[Finding]:
-    clean = _strip_comments_for_pqc("", text)
+def _combine(found: list[Finding], extra: list[Finding], text: str, path: str = "") -> list[Finding]:
+    clean = _strip_comments_for_pqc(path, text)
     if any(rules.PQC_NAME.search(line) and not rules.COMMENT.match(line) for line in clean.splitlines()):
         found = [f for f in found if not f.rule.startswith("proxy-")]
     lines = {f.line for f in found}
@@ -381,7 +391,7 @@ def survey(project: Project, progress: Callable[[str], None] = lambda message: N
             report.done.append(item.pqc)
         found = by_file.pop(item.path, [])
         text = item.text or (_text(project.root, item.path) if found or item.extra else "")
-        site = _site(item.path, _combine(found, item.extra, text), text)
+        site = _site(item.path, _combine(found, item.extra, text, item.path), text)
         if site:
             _file_away(report, site)
     for path, found in by_file.items():  # files we skip but qScan reads, such as key stores
