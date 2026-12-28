@@ -15,14 +15,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from pqshift import codeview, languages, scanner
+from pqshift import codeview, languages, scanner, target
 from pqshift.config import Project
 from pqshift.scanner import ScanError, Site
 
 TEST_TIMEOUT = 600
 SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift", "target", ".gradle"}
 SAFE_IMPORTS = {"base64", "hashlib", "hmac", "json", "secrets", "struct", "typing", "collections", "dataclasses"}
-BANNED_CALLS = {"eval", "exec", "compile", "__import__", "open", "getattr", "setattr", "globals", "vars", "locals", "breakpoint"}
+BANNED_CALLS = {"eval", "exec", "compile", "__import__", "__builtins__", "open", "getattr", "setattr", "globals", "vars", "locals", "breakpoint"}
+DANGEROUS_MODULE_ATTRS = {"os", "sys", "io", "builtins", "__builtins__", "_os", "_shutil", "shutil", "subprocess", "importlib"}
 PQC_CLASSES = {
     "ML-KEM-768": ("MLKEM768PrivateKey", "MLKEM768PublicKey"),
     "ML-KEM-1024": ("MLKEM1024PrivateKey", "MLKEM1024PublicKey"),
@@ -142,6 +143,13 @@ def check_safe(before: str, after: str) -> Check:
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == "os" and id(n) not in old_os_attr_parents
     }
     before_dunders = {n.attr for n in ast.walk(old_tree) if isinstance(n, ast.Attribute) and n.attr.startswith("__")}
+    before_attrs = {n.attr for n in ast.walk(old_tree) if isinstance(n, ast.Attribute)}
+    before_from_imports = {
+        (n.module or "", item.name)
+        for n in ast.walk(old_tree)
+        if isinstance(n, ast.ImportFrom)
+        for item in n.names
+    }
     os_aliases = {"os"}
     os_imported = "os" in (allowed | _imports(tree))
     os_attr_parents = {
@@ -167,6 +175,10 @@ def check_safe(before: str, after: str) -> Check:
             for item in node.names:
                 if item.name != "urandom":
                     problems.append(f"imports os.{item.name}")
+        elif isinstance(node, ast.ImportFrom):
+            for item in node.names:
+                if item.name in DANGEROUS_MODULE_ATTRS and (node.module or "", item.name) not in before_from_imports:
+                    problems.append(f"imports {node.module}.{item.name}")
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in os_aliases:
             for target in node.targets:
                 if isinstance(target, ast.Name):
@@ -190,6 +202,8 @@ def check_safe(before: str, after: str) -> Check:
                 problems.append(f"uses os.{node.attr} on line {node.lineno}")
         if isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr not in before_dunders:
             problems.append(f"uses {node.attr} on line {node.lineno}")
+        if isinstance(node, ast.Attribute) and node.attr in DANGEROUS_MODULE_ATTRS and node.attr not in before_attrs:
+            problems.append(f"uses .{node.attr} on line {node.lineno}")
     if problems:
         return Check(name, False, "; ".join(problems))
     return Check(name, True, "Only the original imports, the cryptography package and basic helpers.")
@@ -862,7 +876,7 @@ def run_tests(project: Project, path: str, after: str | None = None, edits: tupl
             for edit in edits:
                 (copy / edit.path).write_bytes(edit.after.encode("utf-8"))
         if pkg_dirs:
-            npm = shutil.which("npm")
+            npm = target.which("npm")
             if not npm:
                 return Check(name, False, "npm is needed to install updated Node dependencies.")
             npm_env = _isolated_env(Path(folder))

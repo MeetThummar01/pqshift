@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,6 +15,37 @@ GITHUB = re.compile(
 )
 CLONE_TIMEOUT = 600
 SAMPLE = Path(os.environ["PQSHIFT_SAMPLE_DIR"]).resolve() if os.environ.get("PQSHIFT_SAMPLE_DIR") else Path(__file__).resolve().parent.parent / "sample_bank"
+_ORIG_WHICH = shutil.which
+
+
+def which(name: str) -> str | None:
+    """Resolve a command from PATH without searching CWD first on Windows."""
+    if shutil.which is not _ORIG_WHICH:
+        res = shutil.which(name)
+        if res is None:
+            return None
+        if sys.platform != "win32" or (Path(res).is_absolute() and Path(res).parent.resolve() != Path.cwd().resolve()):
+            return res
+    path_dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d != "."]
+    if not path_dirs:
+        return None
+    if sys.platform != "win32":
+        return _ORIG_WHICH(name, path=os.pathsep.join(path_dirs))
+    exts = [e.strip() for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e.strip()]
+    has_ext = Path(name).suffix.lower() in {e.lower() for e in exts}
+    candidates = [name] if has_ext else [f"{name}{ext}" for ext in exts]
+    for raw_dir in path_dirs:
+        clean_dir = raw_dir.strip().strip('"')
+        if not clean_dir or clean_dir == ".":
+            continue
+        base = Path(clean_dir)
+        if not base.is_absolute() or not base.is_dir():
+            continue
+        for cand in candidates:
+            full = base / cand
+            if full.is_file() and not full.is_symlink():
+                return str(full)
+    return None
 
 
 class TargetError(Exception):
@@ -108,7 +140,10 @@ def reset_cached_repo(target: str) -> Path:
 
 def _git(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
     # Symlinks and hooks stay off: the code comes from a stranger, and we only want to read it.
-    command = ["git", "-c", "core.symlinks=false", "-c", "core.longpaths=true", "-c", "core.hooksPath=", *args]
+    git_exe = which("git")
+    if not git_exe:
+        raise TargetError("Git is necessary to download a project from GitHub. Install Git.")
+    command = [git_exe, "-c", "core.symlinks=false", "-c", "core.longpaths=true", "-c", "core.hooksPath=", *args]
     env = os.environ | {"GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
     try:
         return subprocess.run(

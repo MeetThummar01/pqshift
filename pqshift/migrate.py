@@ -76,8 +76,9 @@ def _local_modules(project: Project, source_path: str) -> set[str]:
     return {m for m in modules if m}
 
 
-def _literal_write_mode(call: ast.Call) -> bool:
-    mode_node = call.args[1] if len(call.args) >= 2 else None
+def _literal_write_mode(call: ast.Call, is_method: bool = False) -> bool:
+    pos = 0 if is_method else 1
+    mode_node = call.args[pos] if len(call.args) > pos else None
     if mode_node is None:
         for kw in call.keywords:
             if kw.arg == "mode":
@@ -130,6 +131,10 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
                 for item in node.names:
                     if item.name not in SAFE_SYS_ATTRS:
                         problems.append(f"imports sys.{item.name} on line {node.lineno}")
+            else:
+                for item in node.names:
+                    if item.name in checks.DANGEROUS_MODULE_ATTRS:
+                        problems.append(f"imports {mod}.{item.name} on line {node.lineno}")
         elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in ("os", "sys"):
             problems.append(f"aliases {node.value.id} on line {node.lineno}")
         elif isinstance(node, ast.Call):
@@ -152,13 +157,15 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
                     if not (attr == "replace" and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"):
                         if not (attr == "replace" and len(node.args) == 2 and all(isinstance(a, ast.Constant) for a in node.args)):
                             problems.append(f"calls .{attr}() on line {node.lineno}")
-                elif attr == "open" and _literal_write_mode(node):
+                elif attr == "open" and _literal_write_mode(node, is_method=True):
                     problems.append(f"opens file via .open() in write mode on line {node.lineno}")
         elif isinstance(node, ast.Attribute):
             if isinstance(node.value, ast.Name) and node.value.id == "sys" and node.attr not in SAFE_SYS_ATTRS:
                 problems.append(f"uses sys.{node.attr} on line {node.lineno}")
             elif isinstance(node.value, ast.Name) and node.value.id == "os" and node.attr not in ("replace", "urandom"):
                 problems.append(f"uses os.{node.attr} on line {node.lineno}")
+            if node.attr in checks.DANGEROUS_MODULE_ATTRS:
+                problems.append(f"uses .{node.attr} on line {node.lineno}")
             if node.attr.startswith("__"):
                 problems.append(f"uses {node.attr} on line {node.lineno}")
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):

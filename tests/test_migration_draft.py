@@ -404,9 +404,17 @@ def test_migration_checks_block_keyword_open_and_sys_modules_and_allow_var_round
     for unsafe in (
         'import os\nopen(file="/tmp/pwned", mode="w").write("x")\n',
         'import sys\nsys.modules["os"].system("whoami")\n',
+        'def m():\n    return __builtins__["eval"]("1+1")\n',
+        'from pathlib import Path\ndef m():\n    return Path("/tmp/pwned").open("w")\n',
+        'from pathlib import Path\ndef m():\n    return Path("/tmp/pwned").open("wb")\n',
+        'import pathlib\ndef m():\n    return pathlib.os.system("whoami")\n',
+        'import tempfile\ndef m():\n    return tempfile._shutil.rmtree("/tmp/pwned")\n',
     ):
         res = migrate.check_script_safe(proj, "bank/card_vault.py", unsafe)
-        assert not res.passed
+        assert not res.passed, unsafe
+
+    read_only = 'from pathlib import Path\ndef m(p):\n    with Path(p).open("rb") as f:\n        return f.read()\n'
+    assert migrate.check_script_safe(proj, "bank/card_vault.py", read_only).passed
 
     var_roundtrip = GOOD_MIGRATION_SCRIPT.replace(
         'if vault.reveal(new_record) != plain:\n            raise ValueError("Round-trip verification failed before writing")',
@@ -414,3 +422,35 @@ def test_migration_checks_block_keyword_open_and_sys_modules_and_allow_var_round
     )
     assert var_roundtrip != GOOD_MIGRATION_SCRIPT
     assert migrate.check_script_contract(var_roundtrip).passed
+
+
+def test_cli_approve_migration_reports_state_dir_path(tmp_path, monkeypatch, capsys):
+    import io
+    from pqshift import migrate, scanner
+
+    bank = _bank_copy(tmp_path)
+    (bank / "bank" / "card_vault.py").write_text(UPGRADED_CARD_VAULT, encoding="utf-8")
+    proj = config.load(bank)
+    reviews = review.Reviews(proj)
+    site = scanner.Site("bank/card_vault.py", [], ["RSA"], ["encryption"], legacy_only=True)
+    draft = migrate.drafter.Draft(
+        GOOD_MIGRATION_SCRIPT,
+        "Migrates records.",
+        [],
+        [],
+        migrate.run_checks(proj, "bank/card_vault.py", GOOD_MIGRATION_SCRIPT),
+        1,
+        "test",
+    )
+    record = reviews.save(site, "", draft, kind="migration", source_path="bank/card_vault.py")
+
+    class FakeTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr("sys.stdin", FakeTTY("yes\n"))
+    assert cli.main(["approve", str(bank), record["id"], "--by", "Priya"]) == 0
+    out = capsys.readouterr().out
+    expected = proj.state_dir / record["path"]
+    assert expected.is_file()
+    assert f"Applied to {expected}." in out

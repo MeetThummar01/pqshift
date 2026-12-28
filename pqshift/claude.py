@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 
+from pqshift import target
 from pqshift.ai import AIError, AIStatus, Ask, Question, Reply, choose as _choose
 
 
@@ -25,7 +26,7 @@ def _model_for(question: Question) -> str:
 
 def probe() -> AIStatus:
     """Detect whether Claude Code is installed and signed in."""
-    exe = shutil.which("claude")
+    exe = target.which("claude")
     if not exe:
         return AIStatus(
             "claude-code", "Claude Code", False, False,
@@ -152,7 +153,7 @@ def _follow(line: str, question: Question) -> dict | None:
 def ask_claude_code(question: Question) -> dict:
     """Use the Claude Code CLI and its existing login, with every tool turned off."""
     command = [
-        shutil.which("claude") or "claude", "-p", "--model", _model_for(question), "--effort", question.effort,
+        target.which("claude") or "claude", "-p", "--model", _model_for(question), "--effort", question.effort,
         "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--disable-slash-commands",
         "--no-session-persistence", "--system-prompt", question.system,
         "--settings", '{"showThinkingSummaries": true}',

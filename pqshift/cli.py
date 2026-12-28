@@ -309,7 +309,8 @@ def _approve(reviews: review.Reviews, args) -> int:
         print("Nothing was changed.")
         return 1
     reviews.approve(args.draft_id, args.by, record["after_sha256"])
-    print(f"Applied to {reviews.project.root / record['path']}.")
+    dest_root = reviews.project.state_dir if record.get("kind") == "migration" else reviews.project.root
+    print(f"Applied to {dest_root / record['path']}.")
     return 0
 
 
