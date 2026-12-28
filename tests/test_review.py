@@ -577,3 +577,75 @@ def test_web_draft_and_approve_block_during_post_login_triage(project, monkeypat
             if not client.get("/api/jobs").get_json()["ai_triage"]["running"]:
                 break
             time.sleep(0.05)
+
+
+def test_frontend_copy_fallback_fast_open_error_and_sign_in_redirect():
+    import shutil
+    import subprocess
+    from conftest import ROOT
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is not installed")
+    static_dir = (ROOT / "pqshift" / "web" / "static").as_uri()
+    script = f"""
+class FakeNode {{
+  constructor(tag) {{
+    this.tagName = tag?.toUpperCase(); this.localName = tag; this.nodeType = tag ? 1 : 3;
+    this.childNodes = []; this.attrs = {{}}; this.style = {{}};
+    this.dataset = {{ token: "t", sample: "", workspace: "", inDocker: "" }};
+    this.classList = {{ toggle() {{}}, add() {{}}, remove() {{}} }};
+    this.scrollHeight = 100; this.scrollTop = 0; this.clientHeight = 100;
+  }}
+  setAttribute(k, v) {{ this.attrs[k] = String(v); }}
+  removeAttribute(k) {{ delete this.attrs[k]; }}
+  insertBefore(n) {{ if (!this.childNodes.includes(n)) this.childNodes.push(n); }}
+  remove() {{}} querySelectorAll() {{ return []; }} querySelector() {{ return null; }} focus() {{}}
+}}
+const byIdMap = {{ app: new FakeNode("div"), notice: new FakeNode("div") }};
+globalThis.document = {{
+  body: new FakeNode("body"), hidden: false, title: "",
+  createElement: (t) => new FakeNode(t), createElementNS: (_, t) => new FakeNode(t),
+  createTextNode: (t) => Object.assign(new FakeNode(null), {{ data: t }}),
+  getElementById: (id) => byIdMap[id], querySelector: () => null, addEventListener: () => {{}},
+}};
+globalThis.location = {{ hash: "", pathname: "/" }};
+globalThis.history = {{ pushState: () => {{}}, replaceState: () => {{}} }};
+globalThis.scrollTo = () => {{}}; globalThis.addEventListener = () => {{}};
+globalThis.localStorage = {{ getItem: () => null, setItem: () => {{}} }};
+Object.defineProperty(globalThis, "navigator", {{
+  value: {{ clipboard: {{ writeText: async () => {{ throw new Error("denied"); }} }} }},
+  configurable: true,
+}});
+const state = {{
+  project: "sample_bank", headline: "1", note: "",
+  opening: {{ running: false, message: "", error: "bad_dir is not a folder", target: "bad_dir", steps: [] }},
+  ai: {{ providers: [{{ id: "antigravity", name: "Antigravity", installed: true, logged_in: false }}] }},
+  ai_setup: {{}}, ai_login: {{}}, ai_triage: {{}},
+  can_draft: false, run_tests: false,
+  items: [{{ path: "bank/kyc.py", score: 90, band: "Fix now", data: "P", owner: "U", algorithms: ["RSA"], becomes: ["ML-KEM-768"], step: "x", action: "Fix in code", draftable: true, upgraded: false, tests: "", parts: [], findings: [], facts: null, draft: null }}],
+  aside: [], log: [], log_intact: true,
+  jobs: {{ "bank/kyc.py": {{ running: false, message: "", error: "Sign in expired", steps: [] }} }},
+  approving: {{}}, milestones: null,
+}};
+globalThis.fetch = async (url) => ({{
+  ok: true, status: url === "/api/open" ? 202 : 200,
+  json: async () => url === "/api/open" ? {{ running: true, error: "" }} : structuredClone(state),
+}});
+await import("{static_dir}/app.js");
+const {{ store, ui, openProject, ai }} = await import("{static_dir}/store.js");
+const {{ startAI, aiScreen }} = await import("{static_dir}/work.js");
+await new Promise((r) => setTimeout(r, 30));
+
+await ai.copy("https://accounts.google.com/o/oauth2/auth?test=1");
+if (ui.notice !== "The browser did not copy the link. Copy the link of the button.") throw new Error("bad copy notice: " + ui.notice);
+
+await openProject("bad_dir");
+if (ui.notice !== "bad_dir is not a folder") throw new Error("bad open notice: " + ui.notice);
+
+startAI(store.state.items[0]);
+const view = aiScreen();
+if (view.key !== "signin") throw new Error("expected signin card, got: " + view.key);
+"""
+    res = subprocess.run([node, "--input-type=module"], input=script, capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr or res.stdout

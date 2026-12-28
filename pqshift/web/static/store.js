@@ -124,10 +124,10 @@ export const ai = {
   login: (provider, noBrowser) => attempt("login", () => call("/api/ai/login", { provider, no_browser: noBrowser, auto_install: true })),
   submitCode: (code, loginId) => attempt("code", () => call("/api/ai/login/code", { code, login_id: loginId || "" })),
   cancel: () => attempt("cancel", () => call("/api/ai/login/cancel", { login_id: store.state.ai_login?.login_id || "" })),
-  async copy(text) {
+  async copy(value) {
     try {
-      await navigator.clipboard.writeText(text);
-      Object.assign(ui, { copied: text, notice: "" });
+      await navigator.clipboard.writeText(value);
+      Object.assign(ui, { copied: value, notice: "" });
     } catch {
       ui.notice = text.settings.noCopy;
     }
@@ -147,10 +147,14 @@ export function go(tab, change = {}) {
 }
 addEventListener("popstate", () => { Object.assign(ui, { tab: tabInAddress(), sheet: null, wish: null }); store.render(); });
 
-export function openProject(target) {
+export async function openProject(target) {
   Object.assign(ui, { tab: null, you: null, ai: null, sheet: null, wish: null, steps: false, tests: null });
   history.replaceState(null, "", location.pathname);
-  attempt("open", () => call("/api/open", { target }));
+  const worked = await attempt("open", () => call("/api/open", { target }));
+  if (worked && store.state?.project && !store.state.opening?.running && store.state.opening?.error) {
+    ui.notice = store.state.opening.error;
+    store.render();
+  }
 }
 
 export const recents = () => kept.get("recents", []);
