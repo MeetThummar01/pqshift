@@ -213,9 +213,27 @@ def create_app(
         if _host_name(request.host) not in allowlist:
             abort(403)
         if request.method == "POST":
-            origin = request.headers.get("Origin") or request.headers.get("Referer")
-            if origin and _host_name(origin.split("://", 1)[-1].split("/", 1)[0]) not in allowlist:
-                abort(403)
+            origin = request.headers.get("Origin")
+            referer = request.headers.get("Referer")
+            if origin is not None:
+                try:
+                    parsed = urlsplit(origin.strip())
+                except ValueError:
+                    abort(403)
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or parsed.username or parsed.password
+                    or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+                    or (parsed.hostname or "").lower() not in allowlist
+                ):
+                    abort(403)
+            elif referer is not None:
+                try:
+                    parsed = urlsplit(referer.strip())
+                except ValueError:
+                    abort(403)
+                if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or (parsed.hostname or "").lower() not in allowlist:
+                    abort(403)
             sent = request.headers.get("X-Pqshift-Token", "")
             if not secrets.compare_digest(sent.encode(), app.config["TOKEN"].encode()):
                 abort(403)
@@ -699,6 +717,8 @@ def create_app(
             path = now.reviews.get(draft_id)["path"]
             trail.expect("check", "apply")
             with lock:
+                if jobs.get(path, {}).get("running"):
+                    raise review.ReviewError(f"AI already writes new code for {path}.")
                 approving[path] = trail
             now.approve(draft_id, reviewer, sha256, trail)
         finally:

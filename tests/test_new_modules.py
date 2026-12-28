@@ -330,3 +330,25 @@ def test_expired_sign_in_during_triage_still_opens_the_project(project, monkeypa
     monkeypatch.setattr(workspace.ai_mod, "resolve", lambda name="auto": (status, "Antigravity (Google)", expired))
     space = workspace.Workspace(str(project.root))
     assert space.ranked and "Sign in with your Google Account." in space.note
+
+
+def test_target_which_ignores_cwd_and_config_validates_asset_strings(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        rogue = tmp_path / "rogue"
+        rogue.mkdir()
+        (rogue / "node.cmd").write_text("@echo pwned\r\n", encoding="utf-8")
+        monkeypatch.chdir(rogue)
+        monkeypatch.setenv("PATH", "")
+        assert target.which("node") is None
+
+    for bad_toml in (
+        '[[asset]]\npath = 123\nsensitivity = "restricted"\nprotect_years = 10\nexposure = "external"\n',
+        '[[asset]]\npath = "a.py"\nsensitivity = "restricted"\nprotect_years = 10\nexposure = "external"\ndata = 123\n',
+        '[[asset]]\npath = "a.py"\nsensitivity = "restricted"\nprotect_years = 10\nexposure = "external"\nowner = ["Bob"]\n',
+    ):
+        (tmp_path / "pqshift.toml").write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(config.ConfigError):
+            config.load(tmp_path)

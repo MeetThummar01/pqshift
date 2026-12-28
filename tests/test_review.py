@@ -646,6 +646,77 @@ if (ui.notice !== "bad_dir is not a folder") throw new Error("bad open notice: "
 startAI(store.state.items[0]);
 const view = aiScreen();
 if (view.key !== "signin") throw new Error("expected signin card, got: " + view.key);
+
+// Whitespace-only reviewer name keeps nameField visible; whitespace wish yields empty reason
+const {{ move, youScreen }} = await import("{static_dir}/you.js");
+const readyDraft = {{
+  id: "d1", status: "ready", created: "2026-12-28T00:00:00Z", summary: "ok",
+  look_closely_at: [], before_release: [], checks: [{{ name: "It is valid Python", passed: true, detail: "ok" }}],
+  attempts: 1, failures: [], source: "test", after_sha256: "abc", steps: [], written_by: "test", diff: "", also: [],
+}};
+store.state.can_draft = true;
+store.state.jobs = {{}};
+store.state.items[0].draft = readyDraft;
+ui.name = "   ";
+move(readyDraft, 1);
+if (!JSON.stringify(youScreen()).includes('"reviewer"')) throw new Error("expected nameField for whitespace name");
+let rejectBody = null;
+globalThis.fetch = async (url, opts) => {{
+  if (url === "/api/reject") rejectBody = JSON.parse(opts.body);
+  return {{ ok: true, status: 200, json: async () => structuredClone(store.state) }};
+}};
+ui.wish = {{ point: "Check hkdf", text: "   " }};
+await youScreen().kids.find((k) => k.tag === "form").props.onsubmit({{ preventDefault() {{}}, submitter: {{ name: "only" }} }});
+if (!rejectBody || rejectBody.reason !== "") throw new Error("expected empty reason for whitespace wish");
 """
     res = subprocess.run([node, "--input-type=module"], input=script, capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_web_origin_validation_and_approve_blocked_while_draft_running(project, monkeypatch):
+    import threading
+
+    app = web.create_app()
+    client = app.test_client()
+    headers = {"X-Pqshift-Token": app.config["TOKEN"]}
+    for bad_origin in ("http://127.0.0.1?@evil.com", "data://127.0.0.1/foo", "http://user@127.0.0.1", "https://127.0.0.1/path"):
+        assert client.post("/api/open", json={"target": ""}, headers={**headers, "Origin": bad_origin}).status_code == 403
+    assert client.post("/api/open", json={"target": ""}, headers={**headers, "Referer": "http://127.0.0.1:8420/#you"}).status_code == 202
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_ask(q):
+        if q.tier == "fast":
+            return {"files": []}
+        entered.set()
+        release.wait(timeout=5.0)
+        return reply(PQC_VAULT)
+
+    st = ai.AIStatus("antigravity", "Antigravity", True, True)
+    monkeypatch.setattr(ai, "resolve", lambda name="auto": (st, "test", slow_ask))
+    monkeypatch.setattr(ai, "providers", lambda mode="auto": {"antigravity": st, "claude": st})
+
+    app2 = web.create_app(str(project.root), ai="auto")
+    app2.config["OPEN"](str(project.root))
+    c2 = app2.test_client()
+    h2 = {"X-Pqshift-Token": app2.config["TOKEN"]}
+    for _ in range(200):
+        if not c2.get("/api/jobs").get_json()["opening"]["running"]:
+            break
+        time.sleep(0.02)
+
+    site = scanner.scan(project)[0]
+    draft1 = drafter.write_draft(project, site, RSA_VAULT, lambda q: reply(PQC_VAULT), "test")
+    rec1 = review.Reviews(project).save(site, RSA_VAULT, draft1)
+
+    assert c2.post("/api/draft", json={"path": "app/vault.py"}, headers=h2).status_code == 202
+    assert entered.wait(timeout=5.0)
+    try:
+        res = c2.post("/api/approve", json={"draft": rec1["id"], "reviewer": "Priya", "sha256": rec1["after_sha256"]}, headers=h2)
+        assert res.status_code == 409 and "already writes" in res.get_json()["error"]
+    finally:
+        release.set()
+        for _ in range(200):
+            if not c2.get("/api/jobs").get_json()["jobs"]["app/vault.py"]["running"]:
+                break
+            time.sleep(0.02)

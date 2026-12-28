@@ -5,7 +5,7 @@ import re
 import shutil
 import subprocess
 
-from pqshift import antigravity, claude
+from pqshift import antigravity, claude, target
 from pqshift.ai import AIError, AIStatus, AuthRequiredError
 
 URL_HOSTS = ("claude.ai", "claude.com")
@@ -13,7 +13,7 @@ FAILED = "Couldn't log in:"
 
 
 def find() -> str:
-    exe = shutil.which("claude")
+    exe = target.which("claude")
     if not exe:
         raise AIError(claude.probe().message)
     return exe

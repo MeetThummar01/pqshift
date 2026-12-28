@@ -103,8 +103,14 @@ def _iso_date(value, where: str) -> date:
 
 def _asset(entry: dict) -> Asset:
     path = entry.get("path")
-    if not path:
+    if not isinstance(path, str) or not path.strip():
         raise ConfigError("Each [[asset]] must have a path.")
+    data = entry.get("data", path)
+    if not isinstance(data, str):
+        raise ConfigError(f"data for {path} must be text.")
+    owner = entry.get("owner", "Unassigned")
+    if not isinstance(owner, str):
+        raise ConfigError(f"owner for {path} must be text.")
     years = entry.get("protect_years")
     if type(years) is not int or years < 0:
         raise ConfigError(f"protect_years for {path} must be a whole number, 0 or more.")
@@ -112,12 +118,12 @@ def _asset(entry: dict) -> Asset:
         raise ConfigError(f"stored for {path} must be true or false.")
     return Asset(
         path=path,
-        data=entry.get("data", path),
+        data=data,
         sensitivity=_one_of(entry.get("sensitivity"), SENSITIVITIES, f"sensitivity for {path}"),
         protect_years=years,
         exposure=_one_of(entry.get("exposure"), EXPOSURES, f"exposure for {path}"),
         stored=entry.get("stored", True),
-        owner=entry.get("owner", "Unassigned"),
+        owner=owner,
     )
 
 

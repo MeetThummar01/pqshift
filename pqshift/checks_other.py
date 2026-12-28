@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ElementTree
 from collections import Counter
 from pathlib import Path, PurePosixPath
 
-from pqshift import codeview, languages, platform, rules
+from pqshift import codeview, languages, platform, rules, target
 from pqshift.checks import Check, Edit, scan_text
 from pqshift.scanner import ScanError, Site
 
@@ -60,7 +60,7 @@ def _run(command: list[str], folder: str) -> tuple[int, str]:
 
 def _parser(language: languages.Language, suffix: str, text: str) -> tuple[str, list[str], str] | None:
     """A tool that parses a file without running it: (file name, command, what it proves)."""
-    if language is languages.NODE and shutil.which("node"):
+    if language is languages.NODE and target.which("node"):
         if suffix in (".ts", ".mts", ".cts"):
             script = (
                 "const m=require('module'),fs=require('fs');"
@@ -71,15 +71,15 @@ def _parser(language: languages.Language, suffix: str, text: str) -> tuple[str, 
         if suffix != ".tsx" and suffix != ".jsx":
             name = "draft.mjs" if re.search(r"^\s*(?:import|export)\b", text, re.M) else "draft.cjs"
             return name, ["node", "--check", name], "Node.js parsed it."
-    if language is languages.GO and shutil.which("gofmt"):
+    if language is languages.GO and target.which("gofmt"):
         return "draft.go", ["gofmt", "-e", "-l", "draft.go"], "gofmt parsed it."
-    if language is languages.JAVA and shutil.which("javac"):
+    if language is languages.JAVA and target.which("javac"):
         return "Draft.java", ["javac", "-proc:none", "-XDshould-stop.ifNoError=PARSE", "-XDshould-stop.ifError=PARSE", "Draft.java"], "The Java compiler parsed it."
-    if language is languages.RUST and shutil.which("rustfmt"):
+    if language is languages.RUST and target.which("rustfmt"):
         return "draft.rs", ["rustfmt", "--edition", "2021", "--emit", "stdout", "draft.rs"], "rustfmt parsed it."
-    if language is languages.PHP and shutil.which("php"):
+    if language is languages.PHP and target.which("php"):
         return "draft.php", ["php", "-l", "draft.php"], "PHP parsed it."
-    if language is languages.RUBY and shutil.which("ruby"):
+    if language is languages.RUBY and target.which("ruby"):
         return "draft.rb", ["ruby", "-c", "draft.rb"], "Ruby parsed it."
     return None
 
@@ -124,7 +124,7 @@ def check_syntax(path: str, before: str, after: str) -> Check:
             file, command, proof = tool
             (Path(folder) / file).write_bytes(after.encode("utf-8"))
             try:
-                code, output = _run([shutil.which(command[0]) or command[0], *command[1:]], folder)
+                code, output = _run([target.which(command[0]) or command[0], *command[1:]], folder)
                 if not (language is languages.NODE and suffix in (".ts", ".mts", ".cts") and code == 42):
                     return Check(name, code == 0, proof if code == 0 else output[-1500:])
             except (OSError, subprocess.TimeoutExpired):

@@ -7,6 +7,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from pqshift import target
+
 
 @dataclass(frozen=True)
 class Language:
@@ -215,7 +217,7 @@ def _command(here: Path, root: Path) -> list[str] | None:
         except (ValueError, AttributeError, OSError):
             script = ""
         if script and "no test specified" not in script:
-            return [shutil.which("npm") or "npm", "test"]
+            return [target.which("npm") or "npm", "test"]
     if (here / "go.mod").is_file():
         return ["go", "test", "./..."]
     if (here / "Cargo.toml").is_file():
@@ -223,8 +225,8 @@ def _command(here: Path, root: Path) -> list[str] | None:
     for wrapper, build in (("gradlew.bat" if sys.platform == "win32" else "gradlew", "gradle"), ("mvnw.cmd" if sys.platform == "win32" else "mvnw", "maven")):
         if (here / wrapper).is_file():
             return [str(Path(".") / wrapper), "test"] if build == "gradle" else [str(Path(".") / wrapper), "-q", "test"]
-    if (here / "pom.xml").is_file() and shutil.which("mvn"):
-        return [shutil.which("mvn"), "-q", "test"]
+    if (here / "pom.xml").is_file() and target.which("mvn"):
+        return [target.which("mvn"), "-q", "test"]
     if any(here.glob("*.sln")) or any(here.glob("*.slnx")) or any(here.glob("*Test*.csproj")):
         return ["dotnet", "test", "--nologo"]
     if (here / "manage.py").is_file():

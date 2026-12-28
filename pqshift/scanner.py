@@ -21,7 +21,7 @@ from pathlib import Path
 
 from pqshift import codeview, languages, platform, rules
 from pqshift.config import Project
-from pqshift.target import home
+from pqshift.target import home, which as _which
 
 LOCKED = Path(__file__).resolve().parent / "qscan"  # package.json and the lock file that pin qScan
 SKIP_FOLDERS = {
@@ -105,7 +105,7 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
     entry = folder / "node_modules/@quantakrypto/qscan/dist/cli.js"
     if entry.is_file():
         return entry
-    npm = shutil.which("npm")
+    npm = _which("npm")
     if not npm:
         raise ScanError("Node.js 20 or newer is necessary. Install it from https://nodejs.org. Then do the scan again.")
     with _qscan_lock:
@@ -136,7 +136,7 @@ def qscan_path(progress: Callable[[str], None] = lambda message: None) -> Path:
 
 def run_qscan(root: Path, source: tuple[str, ...], progress: Callable[[str], None] = lambda message: None) -> list[Finding]:
     """Scan folders or single files under root and return qScan's findings, unchanged."""
-    node = shutil.which("node")
+    node = _which("node")
     if not node:
         raise ScanError("Node.js 20 or newer is necessary. Install it from https://nodejs.org. Then do the scan again.")
     entry = qscan_path(progress)

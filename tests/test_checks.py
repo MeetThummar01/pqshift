@@ -466,3 +466,14 @@ def test_python_ast_checks_cover_pycryptodome_except_comprehensions_and_type_hin
     monkeypatch.setattr(checks.subprocess, "run", fake_run)
     assert checks.check_tests(project.root, ".", ["pytest", "-q"]).passed
     assert str(project.root) in seen_env.get("PYTHONPATH", "")
+
+
+def test_check_safe_blocks_builtins_and_stdlib_reexports():
+    before = "def f(x):\n    return x\n"
+    for bad in (
+        "def f(x):\n    return __builtins__['eval']('1+1')\n",
+        "from typing import sys\ndef f(x):\n    return sys.exit(1)\n",
+        "import typing\ndef f(x):\n    return typing.sys.exit(1)\n",
+        "import dataclasses\ndef f(x):\n    return dataclasses.sys.modules\n",
+    ):
+        assert not checks.check_safe(before, bad).passed, bad
