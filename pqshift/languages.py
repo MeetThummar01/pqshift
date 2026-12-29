@@ -173,7 +173,7 @@ BUILD_FILES = re.compile(
 def of(path: str) -> Language | None:
     """Return the language of a file, or None if pqshift can't draft a change to it."""
     name = PurePosixPath(path).name.lower()
-    if name in CONFIG_NAMES or name.startswith("dockerfile.") or name.endswith(".dockerfile") or BUILD_FILES.search(path):
+    if name in CONFIG_NAMES or name.startswith(("dockerfile.", "dockerfile-", "containerfile.", "containerfile-")) or name.endswith(".dockerfile") or BUILD_FILES.search(path):
         return CONFIG
     suffix = PurePosixPath(path).suffix.lower()
     return BY_SUFFIX.get(suffix) or (CONFIG if suffix in CONFIG_SUFFIXES else None)
@@ -213,10 +213,11 @@ def _command(here: Path, root: Path) -> list[str] | None:
     package = here / "package.json"
     if package.is_file():
         try:
-            script = json.loads(package.read_text(encoding="utf-8")).get("scripts", {}).get("test", "")
+            scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts")
+            script = scripts.get("test", "") if isinstance(scripts, dict) else ""
         except (ValueError, AttributeError, OSError):
             script = ""
-        if script and "no test specified" not in script:
+        if isinstance(script, str) and script and "no test specified" not in script:
             return [target.which("npm") or "npm", "test"]
     if (here / "go.mod").is_file():
         return ["go", "test", "./..."]

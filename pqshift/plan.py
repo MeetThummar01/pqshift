@@ -55,7 +55,7 @@ def write(
     ms = milestones.evaluate(project, ranked, approved_paths=approved_paths, today=today)
     out = [
         f"# Post-quantum upgrade plan for {project.name}", "",
-        f"{date.today():%d %B %Y}. pqshift read {report.files:,} files in {report.seconds:.0f} seconds. {headline(ranked, report)}", "",
+        f"{today or date.today():%d %B %Y}. pqshift read {report.files:,} files in {report.seconds:.0f} seconds. {headline(ranked, report)}", "",
     ]
     if note:
         out += [_plain(note), ""]
@@ -106,7 +106,12 @@ def write(
         first = report.other[0]
         aside.append(f"- {len(report.other)} other security problems have nothing to do with quantum computers. The first is {_code(first.file)}, line {first.line}: {_plain(first.message)}")
     if report.libraries:
-        names = sorted({f.snippet.split("@")[0].split(" ")[0].strip('"') or f.algorithm for f in report.libraries})
+        names = set()
+        for f in report.libraries:
+            token = f.snippet.strip('"').split(" ")[0]
+            pkg = token.rsplit("@", 1)[0] if "@" in token.lstrip("@") else token
+            names.add(pkg or f.algorithm)
+        names = sorted(names)
         aside.append(f"- {len(names)} {'library contains' if len(names) == 1 else 'libraries contain'} classical crypto the code may not use: {', '.join(_code(n) for n in names[:12])}.")
     if aside:
         out += ["## Also seen", "", *aside, ""]

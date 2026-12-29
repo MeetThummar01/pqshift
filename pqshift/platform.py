@@ -237,6 +237,55 @@ PYTHON_STEP = "Run `python -c \"import ssl; print(ssl.OPENSSL_VERSION)\"` on the
 DOTNET_STEP = "Use .NET 10 or newer. The system must be Windows 11 or Linux with OpenSSL 3.5."
 
 
+def _node_clause(clause: str) -> str:
+    """Evaluate one npm semver comparator set (e.g., '^20.0.0', '>=22 <24', '>=24 <24.5')."""
+    if re.search(r"\b(?:22)\.(?:x|\*)\b|^[*x]$", clause.strip(), re.I):
+        return CHECK
+    comparators = re.findall(r"(<=?|>=?|~|\^|=)?\s*v?(\d+(?:\.[0-9]+)*)", clause)
+    if not comparators:
+        return CHECK
+    lower_verdict = None
+    upper_old = False
+    has_bounded_upper = False
+    for op, raw in comparators:
+        ver = _version(raw)
+        if not ver:
+            continue
+        if op == "^":
+            maj, minor = ver[0], ver[1] if len(ver) > 1 else 0
+            if maj < 22 or maj == 23:
+                return OLD
+            if maj == 22:
+                return OK if minor >= 20 else CHECK
+            if maj == 24:
+                return OK if minor >= 5 else CHECK
+            return OK
+        if op == "~":
+            return _node(ver if len(ver) > 1 else (ver[0], 0))
+        if op in ("<", "<="):
+            has_bounded_upper = True
+            maj = ver[0]
+            minor = ver[1] if len(ver) > 1 else (0 if op == "<" else 999999)
+            if (maj, minor) < (22, 20) or (op == "<" and (maj, minor) <= (22, 20)):
+                return OLD
+            if maj == 24 and ((op == "<" and minor <= 5) or (op == "<=" and minor < 5)):
+                upper_old = True
+            elif maj < 24 and op == "<":
+                upper_old = True
+        else:
+            v = _node(ver)
+            if op == ">" and ver[0] < 25:
+                v = CHECK
+            lower_verdict = v
+    if upper_old and lower_verdict == OLD:
+        return OLD
+    if has_bounded_upper and upper_old and any(_version(raw)[0] >= 24 for op, raw in comparators if op not in ("<", "<=")):
+        return OLD
+    if has_bounded_upper and lower_verdict != OK:
+        return CHECK
+    return lower_verdict or _node(_version(clause))
+
+
 def _package_json(text: str, result, at) -> list[Runtime]:
     try:
         data = json.loads(text)
@@ -250,12 +299,10 @@ def _package_json(text: str, result, at) -> list[Runtime]:
     if isinstance(wanted, str) and _version(wanted):
         line = next((n for n, _ in at(r'"node"\s*:')), 1)
         clauses = [c.strip() for c in wanted.split("||") if c.strip()]
-        verdicts = [_node(_version(c)) for c in clauses if _version(c)]
-        if all(v == OK for v in verdicts) and len(clauses) == len(verdicts) and not any(
-            re.search(r"\b(?:22)\.(?:x|\*)\b|^[*x]$", c, re.I) for c in clauses
-        ):
+        verdicts = [_node_clause(c) for c in clauses if _version(c)]
+        if verdicts and len(clauses) == len(verdicts) and all(v == OK for v in verdicts):
             return result("runtime-node", OK, f"Node.js {wanted}", NODE_STEP, line)
-        if len(clauses) == 1 and verdicts[0] == OLD and not re.match(r"\s*(?:>|\^)", wanted):
+        if verdicts and len(clauses) == len(verdicts) and all(v == OLD for v in verdicts):
             return result("runtime-node", OLD, f"Node.js {wanted}", NODE_STEP, line)
         return result("runtime-node", CHECK, f"The project can use Node.js {wanted}. Versions before 22.20 do not have post-quantum protection.", NODE_STEP, line)
     if not packages:

@@ -34,6 +34,9 @@ export const ui = {
 
 let timer = null;
 let misses = 0;
+let epoch = 0;
+let nextSend = 0;
+const activeSends = [];
 
 export async function call(path, body) {
   const options = body && {
@@ -57,11 +60,19 @@ const isBusy = (now) => now.opening.running || signingIn(now) || now.ai_triage?.
   || Object.values(now.jobs).some((job) => job.running) || Object.keys(now.approving || {}).length > 0;
 
 export async function refresh() {
+  const mine = ++epoch;
+  if (timer) {
+    clearTimeout(timer);
+    timer = null;
+  }
   try {
-    store.state = { ...BLANK, ...(await call("/api/state")) };
+    const fresh = await call("/api/state");
+    if (mine !== epoch) return;
+    store.state = { ...BLANK, ...fresh };
     ui.notice = ui.notice === text.offline ? "" : ui.notice;
     remember();
   } catch (error) {
+    if (mine !== epoch) return;
     ui.notice = error.message;
   }
   store.render();
@@ -73,20 +84,27 @@ function follow() {
   const { state } = store;
   if (timer || !state || !(isBusy(state) || ui.sending === "approve")) return;
   timer = setTimeout(async () => {
+    const mine = epoch;
     let now;
     try {
       now = await call("/api/jobs");
+      if (mine !== epoch) {
+        timer = null;
+        return;
+      }
       if (misses) ui.notice = "";
       misses = 0;
     } catch (error) {
+      timer = null;
+      if (mine !== epoch) return;
       misses += 1;
       if (misses === 3) ui.notice = error.message;
-      timer = null;
       store.render();
       follow();
       return;
     }
     timer = null;
+    if (mine !== epoch) return;
     const before = store.state;
     const ended = (before.opening.running && !now.opening.running)
       || (signingIn(before) && !signingIn(now))
@@ -104,6 +122,8 @@ function follow() {
 
 /** Do something the person asked for, and say so if it fails. */
 export async function attempt(kind, work) {
+  const id = ++nextSend;
+  activeSends.push({ id, kind });
   Object.assign(ui, { notice: "", undo: null, sending: kind });
   store.render();
   follow();
@@ -114,7 +134,9 @@ export async function attempt(kind, work) {
     ui.notice = error.message;
     worked = false;
   }
-  ui.sending = "";
+  const at = activeSends.findIndex((entry) => entry.id === id);
+  if (at >= 0) activeSends.splice(at, 1);
+  ui.sending = activeSends.at(-1)?.kind || "";
   await refresh();
   return worked;
 }
@@ -148,13 +170,14 @@ export function go(tab, change = {}) {
 addEventListener("popstate", () => { Object.assign(ui, { tab: tabInAddress(), sheet: null, wish: null }); store.render(); });
 
 export async function openProject(target) {
+  const worked = await attempt("open", () => call("/api/open", { target }));
+  if (!worked) return;
   Object.assign(ui, { tab: null, you: null, ai: null, sheet: null, wish: null, steps: false, tests: null });
   history.replaceState(null, "", location.pathname);
-  const worked = await attempt("open", () => call("/api/open", { target }));
-  if (worked && store.state?.project && !store.state.opening?.running && store.state.opening?.error) {
+  if (store.state?.project && !store.state.opening?.running && store.state.opening?.error) {
     ui.notice = store.state.opening.error;
-    store.render();
   }
+  store.render();
 }
 
 export const recents = () => kept.get("recents", []);
@@ -207,9 +230,14 @@ const base = (path) => path.split("/").at(-1);
 export function fileName(item) {
   const twins = store.state.items.filter((each) => each !== item && base(each.path) === base(item.path));
   if (!twins.length) return base(item.path);
-  const parts = item.path.split("/").slice(0, -1);
-  const folder = parts.find((part, at) => twins.every((twin) => twin.path.split("/")[at] !== part)) || parts.at(-1);
-  return folder ? `${folder}/${base(item.path)}` : base(item.path);
+  const parts = item.path.split("/");
+  const folder = parts.slice(0, -1).find((part, at) => twins.every((twin) => twin.path.split("/")[at] !== part));
+  if (folder) return `${folder}/${base(item.path)}`;
+  for (let size = 2; size <= parts.length; size += 1) {
+    const suffix = parts.slice(-size).join("/");
+    if (twins.every((twin) => twin.path.split("/").slice(-size).join("/") !== suffix)) return suffix;
+  }
+  return item.path;
 }
 
 // Sections that open and close

@@ -4,6 +4,7 @@ qScan from pqc-tools does the first pass. rules.py corrects it, codeview.py read
 closely, and platform.py checks the versions that decide how connections are protected.
 """
 
+import ast
 import json
 import os
 import re
@@ -529,7 +530,12 @@ def _python_site(path: str, findings: list[Finding], source: str) -> Site | None
     action = min((a for a, _ in actions.values()), key=ORDER.index)
     reason = next((r for a, r in actions.values() if a == action and r), "")
     roles = {CATEGORY_ROLE[f.category] for f in findings if f.category in CATEGORY_ROLE}
-    legacy_only = all(codeview.is_legacy(codeview.scope_at(source, f.line)) for f in findings)
+    tree = ast.parse(source)
+    legacy_only = all(
+        codeview.is_legacy(codeview.scope_at(source, f.line))
+        or (codeview.is_import(f.snippet or (lines[f.line - 1] if 0 < f.line <= len(lines) else "")) and codeview.legacy_only_import(tree, f.line))
+        for f in findings
+    )
     return Site(
         path, _ordered(findings), sorted({use.family for use in uses}), sorted(seen_roles or roles),
         legacy_only=legacy_only, action=action, reason=reason,

@@ -77,6 +77,8 @@ def _local_modules(project: Project, source_path: str) -> set[str]:
 
 
 def _literal_write_mode(call: ast.Call, is_method: bool = False) -> bool:
+    if any(isinstance(arg, ast.Starred) for arg in call.args) or any(kw.arg is None for kw in call.keywords):
+        return True
     pos = 0 if is_method else 1
     mode_node = call.args[pos] if len(call.args) > pos else None
     if mode_node is None:
@@ -95,9 +97,23 @@ SAFE_SYS_ATTRS = {"argv", "exit", "stderr", "stdout", "stdin", "version_info", "
 def check_script_safe(project: Project, source_path: str, code: str) -> Check:
     """Verify via AST that the migration script has no unsafe imports, calls, or stray writes."""
     name = "Migration script uses only safe imports and atomic output write"
-    tree = ast.parse(code)
+    try:
+        tree = checks._parse_python(code)
+    except (SyntaxError, ValueError) as error:
+        return Check(name, False, str(error))
     allowed = SCRIPT_IMPORTS | _local_modules(project, source_path)
     problems: list[str] = []
+    safe_write_attrs = {
+        id(n.func)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "replace"
+        and (
+            (isinstance(n.func.value, ast.Name) and n.func.value.id == "os")
+            or (len(n.args) == 2 and all(isinstance(a, ast.Constant) for a in n.args))
+        )
+    }
     os_attr_parents = {
         id(n.value) for n in ast.walk(tree)
         if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "os"
@@ -166,6 +182,8 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
                 problems.append(f"uses os.{node.attr} on line {node.lineno}")
             if node.attr in checks.DANGEROUS_MODULE_ATTRS:
                 problems.append(f"uses .{node.attr} on line {node.lineno}")
+            if node.attr in FORBIDDEN_WRITE_ATTRS and id(node) not in safe_write_attrs:
+                problems.append(f"uses .{node.attr} on line {node.lineno}")
             if node.attr.startswith("__"):
                 problems.append(f"uses {node.attr} on line {node.lineno}")
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -184,7 +202,10 @@ def check_script_safe(project: Project, source_path: str, code: str) -> Check:
 def check_script_contract(code: str) -> Check:
     """Verify via AST that dry-run default, atomic write, round-trip check, auth handling, and counts exist."""
     name = "Migration script meets dry-run, verification, and tamper-handling rules"
-    tree = ast.parse(code)
+    try:
+        tree = checks._parse_python(code)
+    except (SyntaxError, ValueError) as error:
+        return Check(name, False, str(error))
     problems: list[str] = []
 
     strings = {

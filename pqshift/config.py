@@ -157,10 +157,15 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
         value = project.get(key, [])
         if not isinstance(value, list) or not all(isinstance(part, str) for part in value):
             raise ConfigError(f"[project] {key} must be a list of text values.")
-    source = tuple(project.get("source") or ["."])
-    for folder in source:
-        if not (root / folder).resolve().is_relative_to(root):
+    normalized_source = []
+    for folder in project.get("source") or ["."]:
+        resolved = (root / folder).resolve()
+        if not resolved.is_relative_to(root):
             raise ConfigError(f"The source folder {folder} is outside the project.")
+        rel = resolved.relative_to(root).as_posix()
+        if rel not in normalized_source:
+            normalized_source.append(rel)
+    source = tuple(normalized_source or ["."])
     raw_policy = raw.get("policy", {})
     if not isinstance(raw_policy, dict):
         raise ConfigError("[policy] must be a table.")

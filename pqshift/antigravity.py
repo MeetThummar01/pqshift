@@ -306,19 +306,27 @@ def install(
         except (OSError, ValueError, urllib.error.URLError) as error:
             raise AIError(f"pqshift cannot get the Antigravity release data. {error}") from error
 
+        if not isinstance(registry, (list, dict)):
+            raise AIError("The Antigravity release data has an unexpected format.")
         agents = registry if isinstance(registry, list) else registry.get("agents", [])
+        if not isinstance(agents, list):
+            raise AIError("The Antigravity release data has an unexpected format.")
         entry = next((a for a in agents if isinstance(a, dict) and a.get("id") == AGENT_ID), None)
         if not entry:
             raise AIError("The release data does not contain Antigravity.")
-        binary_map = (entry.get("distribution") or {}).get("binary") or {}
-        spec = binary_map.get(plat)
+        dist = entry.get("distribution")
+        binary_map = dist.get("binary") if isinstance(dist, dict) else None
+        spec = binary_map.get(plat) if isinstance(binary_map, dict) else None
         if not isinstance(spec, dict):
             raise AIError(f"Antigravity is not available for {plat}.")
 
         archive_url = str(spec.get("archive", ""))
         expected_sha = str(spec.get("sha256", ""))
         cmd_rel = str(spec.get("cmd", ""))
-        acp_args = [str(a) for a in (spec.get("args") or ["acp"])]
+        raw_args = spec.get("args")
+        if raw_args is not None and not isinstance(raw_args, list):
+            raise AIError("The Antigravity release data has an unexpected format.")
+        acp_args = [str(a) for a in (raw_args or ["acp"])]
         version = str(entry.get("version", "latest"))
         if not SHA256_RE.fullmatch(expected_sha):
             raise AIError("The Antigravity release data does not have a correct SHA-256 checksum.")
@@ -853,6 +861,8 @@ class LoginSession:
             popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen([cmd, *args], **popen_kwargs)
+        except TimeoutError:
+            raise
         except OSError as error:
             with _sessions_lock:
                 _active_sessions.discard(self)
@@ -1108,6 +1118,8 @@ def login(
                 res = subprocess.run([cmd2, *args2], env=_clean_env(), timeout=LOGIN_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise AIError("The Google sign-in did not complete in 5 minutes.") from None
+        except TimeoutError:
+            raise
         except OSError as error:
             raise AIError(f"Antigravity did not start. {error}") from error
         if res.returncode != 0:
@@ -1304,6 +1316,8 @@ async def _ask_once_async(exe: str, question: Question, forced_model: str = "") 
                             f"Your previous reply failed JSON validation: {problem}\n"
                             "Return ONLY a single valid raw JSON object matching the required schema, with no markdown fences."
                         )
+        except TimeoutError:
+            raise
         except OSError as error:
             detail = _read_stderr_tail(stderr_path)
             if detail:

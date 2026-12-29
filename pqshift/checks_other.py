@@ -19,20 +19,27 @@ from pqshift.checks import Check, Edit, scan_text
 from pqshift.scanner import ScanError, Site
 
 STRIP = re.compile(
-    r'r(#*)"[\s\S]*?"\1|@"(?:""|[^"])*"|"""[\s\S]*?"""|/\*[\s\S]*?\*/|//[^\n]*|'
+    r'r(#*)"[\s\S]*?"\1|R"([^()\s\\]{0,16})\([\s\S]*?\)\2"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|/\*[\s\S]*?\*/|//[^\n]*|'
     r'(?<![\w$&])#(?!include|\[|!|define|if|end|el)[^\n]*|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`'
 )
 COMMENTS = re.compile(r"/\*.*?\*/|(?<!:)//[^\n]*|<!--.*?-->|(?:^|\s+)#(?!include|\[|!)[^\n]*", re.S | re.M)
 _STRING_OR_COMMENT = re.compile(
-    r'("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(r(#*)"[\s\S]*?"\2|R"([^()\s\\]{0,16})\([\s\S]*?\)\3"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
     r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#(?!include|\[|!|define|if|end|el)[^\n]*)',
     re.M,
 )
+_STRING_OR_COMMENT_HASH_ALL = re.compile(
+    r'(r(#*)"[\s\S]*?"\2|R"([^()\s\\]{0,16})\([\s\S]*?\)\3"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#[^\n]*)',
+    re.M,
+)
+_DIRECTIVE_LANGUAGES = (languages.C, languages.RUST, languages.CSHARP)
 
 
-def _strip_comments(text: str) -> str:
+def _strip_comments(text: str, path: str = "") -> str:
     """Remove comments while keeping string literals and line numbers intact."""
-    return _STRING_OR_COMMENT.sub(lambda m: m[1] if m[1] is not None else "\n" * m[2].count("\n"), text)
+    pattern = _STRING_OR_COMMENT if languages.of(path) in _DIRECTIVE_LANGUAGES else _STRING_OR_COMMENT_HASH_ALL
+    return pattern.sub(lambda m: m[1] if m[1] is not None else "\n" * m[4].count("\n"), text)
 WEAKER = re.compile(r"ML[-_]?KEM[-_]?512|ML[-_]?DSA[-_]?44", re.I)
 KEM, DSA = re.compile(r"ML[-_]?KEM", re.I), re.compile(r"ML[-_]?DSA", re.I)
 # Things code that only reads old records has no reason to do.
@@ -42,9 +49,15 @@ CREATES = re.compile(
     r"RSA_public_encrypt|RSA_generate_key_ex|RSA\.Create|ECDsa\.Create|ECDSA_do_sign|SecKeyCreateRandomKey|SecKeyCreateSignature|subtle\.generateKey|SigningKey::random|generate_key)\s*[(,)]"
 )
 CRYPTO_LIBRARY = re.compile(
-    r"bouncycastle|bcprov|bcpkix|bcutil|bcpg|@noble/|liboqs|\bcryptography\b|circl|ml-?_?kem|ml-?_?dsa|aws-lc|hkdf|aes-gcm|\bsha2\b|\bpq-?_?crypto|"
-    r"openssl|swift-crypto|rustls|golang\.org/x/crypto|\"engines\"|\"node\"\s*:\s*\"[\d.>=^~<| ]+\"", re.I,
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"bouncycastle|bcprov(?:-[\w.-]+)?|bcpkix(?:-[\w.-]+)?|bcutil(?:-[\w.-]+)?|bcpg(?:-[\w.-]+)?|"
+    r"@noble/(?:post-quantum|hashes|ciphers|curves)|liboqs(?:-[\w.-]+)?|cryptography|circl|"
+    r"ml-?_?kem(?:[-_]?(?:512|768|1024))?|ml-?_?dsa(?:[-_]?(?:44|65|87))?|aws-lc(?:-rs|-fips-sys)?|"
+    r"hkdf|aes-gcm|sha2|pq-?_?crypto|openssl|swift-crypto|rustls|golang\.org/x/crypto|\"engines\""
+    r")(?![A-Za-z0-9_-])|\"node\"\s*:\s*\"[\d.>=^~<| *x-]+\"",
+    re.I,
 )
+_SAFE_NODE_ENGINES = re.compile(r'"node"\s*:\s*"[\d.>=^~<| *x-]+"', re.I)
 BUILD_UNSAFE = re.compile(
     r"\b(?:curl|wget)\b|(?:https?|ftp)://|git\+|ssh://|\bfile:|(?:github|gitlab|bitbucket):|\$\(|[|;&`]|\bpath\s*="
     r"|\"(?:(?:pre|post)\w+|install|prepare|prepack|prepublish\w*)\"\s*:",
@@ -177,8 +190,8 @@ def check_safe(path: str, before: str, after: str) -> Check:
     pattern = languages.of(path).risky
     if not pattern:
         return Check(name, True, "Nothing to compare.")
-    clean_before = _strip_comments(before)
-    clean_after = _strip_comments(after)
+    clean_before = _strip_comments(before, path)
+    clean_after = _strip_comments(after, path)
     known = Counter(" ".join(m[0].split()) for m in re.finditer(pattern, clean_before, re.M))
     added = []
     for match in re.finditer(pattern, clean_after, re.M):
@@ -195,7 +208,7 @@ def check_safe(path: str, before: str, after: str) -> Check:
 def check_replacement(site: Site, after: str) -> Check:
     """The approved algorithms must be in real code, and old ones may only read old records."""
     name = REPLACED
-    code = _strip_comments(after)
+    code = _strip_comments(after, site.path)
     problems = []
     if site.harvestable and not KEM.search(code):
         problems.append("the code never uses ML-KEM")
@@ -240,7 +253,7 @@ def check_setting(site: Site, before: str, after: str) -> Check:
         return Check(name, False, "; ".join(f"line {f.line}: {f.message}" for f in left[:4]))
     if runtime_ok:
         return Check(name, True, runtime_ok)
-    if rules.PQC_NAME.search(_strip_comments(after)) and not rules.PQC_NAME.search(_strip_comments(before)):
+    if rules.PQC_NAME.search(_strip_comments(after, site.path)) and not rules.PQC_NAME.search(_strip_comments(before, site.path)):
         return Check(name, True, "It now names a post-quantum algorithm.")
     return Check(name, True, "No findings left in this file.")
 
@@ -259,8 +272,9 @@ def check_build_files(edits: list[Edit]) -> Check:
         for line in (line.strip() for line in edit.after.splitlines()):
             if line in old:
                 continue
-            no_comment = _strip_comments(line).strip()
-            new_unsafe = bool(BUILD_UNSAFE.search(no_comment))
+            no_comment = _strip_comments(line, edit.path).strip()
+            unsafe_target = _SAFE_NODE_ENGINES.sub("", no_comment)
+            new_unsafe = bool(BUILD_UNSAFE.search(unsafe_target))
             if not new_unsafe and (LAYOUT.match(line) or CRYPTO_LIBRARY.search(no_comment) or shape(line) in shapes):
                 continue
             problems.append(f"{edit.path} gains `{line[:100]}`")

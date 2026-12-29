@@ -209,6 +209,8 @@ def ask_claude_code(question: Question) -> dict:
         raise ClaudeError(f"The Claude CLI sent an error. {said or f'exit code {running.returncode}'}")
     if reply.get("is_error") or "structured_output" not in reply:
         raise ClaudeError(f"The Claude CLI sent an error. {reply.get('result') or reply.get('subtype')}")
+    if not isinstance(reply.get("structured_output"), dict):
+        raise ClaudeError("The answer from Claude is not valid JSON.")
     return Reply(reply["structured_output"], _model_used(reply.get("modelUsage"), _model_for(question)), effort=question.effort)
 
 

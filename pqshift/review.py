@@ -141,7 +141,13 @@ class Reviews:
         if not re.fullmatch(r"[0-9a-f-]+", draft_id) or not path.is_file():
             raise ReviewError(f"The new code {draft_id} is not available.")
         with _lock:
-            return json.loads(path.read_text(encoding="utf-8"))
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                raise ReviewError(f"The new code {draft_id} is damaged and cannot be read.") from None
+            if not isinstance(record, dict) or not isinstance(record.get("path"), str) or not isinstance(record.get("status"), str):
+                raise ReviewError(f"The new code {draft_id} is damaged and cannot be read.")
+            return record
 
     def latest(self, path: str) -> dict | None:
         """Return the newest draft for a source file."""
@@ -186,7 +192,12 @@ class Reviews:
                 if cached and cached[0] == mtime_ns and cached[1] == size:
                     record = cached[2]
                 else:
-                    record = json.loads(path.read_text(encoding="utf-8"))
+                    try:
+                        record = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        continue
+                    if not isinstance(record, dict) or not isinstance(record.get("path"), str) or not isinstance(record.get("status"), str):
+                        continue
                 new_cache[name] = (mtime_ns, size, record)
                 newest[record["path"]] = record
             self._draft_cache = new_cache
@@ -194,9 +205,21 @@ class Reviews:
             self._latest_cache = newest
             return dict(newest)
 
+    def is_applied(self, record: dict) -> bool:
+        """True when an upgrade draft is approved and still present on disk."""
+        if record.get("status") != APPROVED or record.get("kind", "upgrade") == "migration":
+            return False
+        path = record.get("path")
+        if not isinstance(path, str):
+            return False
+        try:
+            return (self.project.root / path).read_bytes().decode("utf-8") == record.get("after")
+        except (OSError, UnicodeDecodeError):
+            return False
+
     def approved(self) -> list[dict]:
-        """Return the newest draft of each file, where that draft was approved."""
-        return [record for record in self.latest_by_path().values() if record["status"] == APPROVED]
+        """Return the newest draft of each file, where that draft was approved and remains on disk."""
+        return [record for record in self.latest_by_path().values() if self.is_applied(record)]
 
     def _write(self, record: dict) -> None:
         self.drafts_dir.mkdir(parents=True, exist_ok=True)
@@ -292,6 +315,12 @@ class Reviews:
                 record_written = False
                 try:
                     with _file_lock(self.log_path.with_suffix(".lock")):
+                        latest_record = self.get(draft_id)
+                        if latest_record["status"] != READY:
+                            raise ReviewError(f"You cannot approve this new code. Its status is: {latest_record['status']}.")
+                        if not fingerprint(latest_record) == latest_record["after_sha256"] == seen_sha256:
+                            raise ReviewError("This is not the new code that you examined. Load the page again and examine the code.")
+                        self._unchanged(latest_record, "changed before applying")
                         for dest, original, updated in targets:
                             existed = dest.exists()
                             _replace(dest, updated)
@@ -373,12 +402,23 @@ class Reviews:
             return
         if sig == self._log_sig:
             return
-        lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        try:
+            lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError:
+            self._log_sig = sig
+            self._log_lines_cache = []
+            self._history_cache = ([], False)
+            return
         previous, entries, intact = "", [], True
+        required_str = ("time", "event", "path", "by", "draft")
         for line in lines:
             try:
                 entry = _strict_json_loads(line)
-                if not isinstance(entry, dict) or "previous" not in entry:
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("previous"), str)
+                    or any(not isinstance(entry.get(field), str) for field in required_str)
+                ):
                     intact = False
                     continue
             except ValueError:

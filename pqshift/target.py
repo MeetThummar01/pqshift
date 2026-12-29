@@ -2,6 +2,7 @@
 
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -168,14 +169,25 @@ def _download(owner: str, repo: str, code: Path, progress, branch: str = "") -> 
         return
     progress(f"Downloading {owner}/{repo}")
     code.parent.mkdir(parents=True, exist_ok=True)
-    partial = code.with_name("code.partial")
-    shutil.rmtree(partial, ignore_errors=True)
+    partial = code.with_name(f"code.partial.{secrets.token_hex(4)}")
     cmd = ["clone", "-q", "--depth", "1", "--single-branch", "--no-tags"]
     if branch:
         cmd += ["--branch", branch]
     cmd += ["--", f"https://github.com/{owner}/{repo}.git", str(partial)]
-    result = _git(*cmd, timeout=CLONE_TIMEOUT)
-    if result.returncode:
-        reason = result.stderr.strip().splitlines()[-1:] or ["unknown error"]
-        raise TargetError(f"pqshift cannot download {owner}/{repo}. {reason[0]}")
-    partial.rename(code)
+    try:
+        result = _git(*cmd, timeout=CLONE_TIMEOUT)
+        if result.returncode:
+            reason = result.stderr.strip().splitlines()[-1:] or ["unknown error"]
+            raise TargetError(f"pqshift cannot download {owner}/{repo}. {reason[0]}")
+        if (code / ".git").is_dir():
+            return
+        try:
+            if code.exists():
+                shutil.rmtree(code)
+            partial.rename(code)
+        except OSError as error:
+            if (code / ".git").is_dir():
+                return
+            raise TargetError(f"pqshift cannot prepare {owner}/{repo}. {error.strerror or error}.") from None
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)

@@ -6,11 +6,13 @@ Python gets the closest reading. checks_other.py covers the other languages.
 """
 
 import ast
+import io
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,12 @@ TEST_TIMEOUT = 600
 SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift", "target", ".gradle"}
 SAFE_IMPORTS = {"base64", "hashlib", "hmac", "json", "secrets", "struct", "typing", "collections", "dataclasses"}
 BANNED_CALLS = {"eval", "exec", "compile", "__import__", "__builtins__", "open", "getattr", "setattr", "globals", "vars", "locals", "breakpoint"}
-DANGEROUS_MODULE_ATTRS = {"os", "sys", "io", "builtins", "__builtins__", "_os", "_shutil", "shutil", "subprocess", "importlib"}
+DANGEROUS_MODULE_ATTRS = {
+    "os", "sys", "io", "builtins", "__builtins__", "_os", "_shutil", "shutil", "subprocess", "importlib",
+    "_sys", "_io", "codecs", "operator", "inspect", "types", "functools", "_create_fn",
+    "posixpath", "ntpath", "ctypes", "pickle", "marshal", "runpy", "pkgutil", "zipimport", "_thread",
+    "threading", "multiprocessing", "socket", "http", "urllib",
+}
 PQC_CLASSES = {
     "ML-KEM-768": ("MLKEM768PrivateKey", "MLKEM768PublicKey"),
     "ML-KEM-1024": ("MLKEM1024PrivateKey", "MLKEM1024PublicKey"),
@@ -76,6 +83,15 @@ def _unannotated_args(args: ast.arguments) -> str:
     return ast.unparse(clean)
 
 
+def _parse_python(source: str) -> ast.AST:
+    """Parse Python source from UTF-8 bytes so PEP 263 coding cookies cannot hide statements."""
+    raw = source.encode("utf-8")
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+    if encoding not in ("utf-8", "utf-8-sig", "ascii"):
+        raise SyntaxError(f"Unsupported source encoding declaration: {encoding}")
+    return ast.parse(raw)
+
+
 def _interface(source: str) -> dict[str, str]:
     """Public functions, classes and constants that other files may rely on."""
     found = {}
@@ -83,7 +99,8 @@ def _interface(source: str) -> dict[str, str]:
     def add(node, prefix=""):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if not node.name.startswith("_") or node.name == "__init__":
-                found[prefix + node.name] = _unannotated_args(node.args)
+                kind = "async " if isinstance(node, ast.AsyncFunctionDef) else ""
+                found[prefix + node.name] = kind + _unannotated_args(node.args)
         elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             found[prefix + node.name] = "class"
             for child in node.body:
@@ -96,7 +113,7 @@ def _interface(source: str) -> dict[str, str]:
             if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
                 found[node.target.id] = "constant"
 
-    for node in ast.parse(source).body:
+    for node in _parse_python(source).body:
         add(node)
     return found
 
@@ -123,7 +140,10 @@ def _imports(tree: ast.AST) -> set[str]:
 def check_safe(before: str, after: str) -> Check:
     """Refuse code that reaches for files, processes or packages the original didn't use."""
     name = "No unexpected imports or calls"
-    old_tree, tree = ast.parse(before), ast.parse(after)
+    try:
+        old_tree, tree = _parse_python(before), _parse_python(after)
+    except (SyntaxError, ValueError) as error:
+        return Check(name, False, str(error))
     allowed = _imports(old_tree)
     before_calls = {n.func.id for n in ast.walk(old_tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
     before_banned = {
@@ -204,6 +224,17 @@ def check_safe(before: str, after: str) -> Check:
             problems.append(f"uses {node.attr} on line {node.lineno}")
         if isinstance(node, ast.Attribute) and node.attr in DANGEROUS_MODULE_ATTRS and node.attr not in before_attrs:
             problems.append(f"uses .{node.attr} on line {node.lineno}")
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "open"
+            and "open" not in before_attrs
+            and (
+                any(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in node.args[:2])
+                or any(kw.arg == "mode" for kw in node.keywords)
+            )
+        ):
+            problems.append(f"calls .open() on line {node.lineno}")
     if problems:
         return Check(name, False, "; ".join(problems))
     return Check(name, True, "Only the original imports, the cryptography package and basic helpers.")
@@ -338,6 +369,8 @@ class _PqcUsageAnalyzer:
         class_attrs: dict[str, str],
         self_names: set[str],
     ) -> str | None:
+        if isinstance(node, ast.Await):
+            return self._expr_kind(node.value, env, class_attrs, self_names)
         if isinstance(node, ast.Name):
             return env.get(node.id)
         if isinstance(node, ast.Attribute):
@@ -575,9 +608,11 @@ class _PqcUsageAnalyzer:
         scope_id: str,
     ) -> None:
         if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
-            key = (scope_id, expr.id)
-            if key in self.assigned_keys:
-                self.used_assigned_keys.add(key)
+            for cand in [".".join(scope[:i]) for i in range(len(scope), 0, -1)] + ["module"]:
+                key = (cand, expr.id)
+                if key in self.assigned_keys:
+                    self.used_assigned_keys.add(key)
+                    break
         elif isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
             if isinstance(expr.value, ast.Name) and expr.value.id in self_names and scope:
                 class_key = (".".join(scope[:-1]), f"self.{expr.attr}")
@@ -639,7 +674,7 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
         for use in uses
         if not use.type_only and not codeview.is_legacy(use.scope)
     ]
-    tree = ast.parse(after)
+    tree = _parse_python(after)
     for node in ast.walk(tree):
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and codeview.is_legacy(node.name):
             for call in ast.walk(node):
@@ -683,57 +718,8 @@ def check_replacement(project: Project, site: Site, after: str) -> Check:
 
 
 def _python_legacy_only_import(tree: ast.AST, line: int) -> bool:
-    """True if a top-level import on `line` is only referenced inside _legacy_* code (or type hints)."""
-    bound: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)) and node.lineno <= line <= (node.end_lineno or node.lineno):
-            for item in node.names:
-                if item.name != "*":
-                    bound.add(item.asname or (item.name.split(".")[0] if isinstance(node, ast.Import) else item.name))
-    if not bound:
-        return False
-    used_legacy = False
-    used_live = False
-
-    def visit(node: ast.AST, in_legacy: bool, in_annotation: bool) -> None:
-        nonlocal used_legacy, used_live
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            next_legacy = in_legacy or codeview.is_legacy(node.name)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for dec in node.decorator_list:
-                    visit(dec, next_legacy, False)
-                for arg in (*node.args.posonlyargs, *node.args.args, node.args.vararg, *node.args.kwonlyargs, node.args.kwarg):
-                    if arg and arg.annotation:
-                        visit(arg.annotation, next_legacy, True)
-                for default in (*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)):
-                    visit(default, next_legacy, False)
-                if node.returns:
-                    visit(node.returns, next_legacy, True)
-                for stmt in node.body:
-                    visit(stmt, next_legacy, False)
-            else:
-                for dec in node.decorator_list:
-                    visit(dec, next_legacy, False)
-                for base in (*node.bases, *node.keywords):
-                    visit(base, next_legacy, False)
-                for stmt in node.body:
-                    visit(stmt, next_legacy, False)
-            return
-        if isinstance(node, ast.AnnAssign):
-            visit(node.annotation, in_legacy, True)
-            if node.value is not None:
-                visit(node.value, in_legacy, in_annotation)
-            return
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in bound and not in_annotation:
-            if in_legacy:
-                used_legacy = True
-            else:
-                used_live = True
-        for child in ast.iter_child_nodes(node):
-            visit(child, in_legacy, in_annotation)
-
-    visit(tree, False, False)
-    return used_legacy and not used_live
+    """True if classical bindings imported on `line` are only referenced inside _legacy_* code (or type hints)."""
+    return codeview.legacy_only_import(tree, line)
 
 
 def check_rescan(site: Site, after: str) -> Check:
@@ -743,7 +729,7 @@ def check_rescan(site: Site, after: str) -> Check:
     except ScanError as error:
         return Check(name, False, str(error))
     if site.path.endswith(".py"):
-        tree = ast.parse(after)
+        tree = _parse_python(after)
         left = [
             f for f in findings
             if not (
@@ -803,7 +789,10 @@ def _copy(project: Project, copy: Path, skip_node_modules: set[str] = ()) -> Non
 def test_plan(project: Project, path: str) -> tuple[str, list[str]] | None:
     """Return the folder and command to test with: from pqshift.toml, else guessed."""
     if project.test_command:
-        return ".", [part.replace("{python}", sys.executable) for part in project.test_command]
+        cmd = [part.replace("{python}", sys.executable) for part in project.test_command]
+        if cmd[0] and not (os.sep in cmd[0] or "/" in cmd[0]):
+            cmd[0] = target.which(cmd[0]) or cmd[0]
+        return ".", cmd
     return languages.test_command(project.root, path)
 
 
@@ -833,6 +822,8 @@ def check_tests(copy: Path, folder: str, command: list[str]) -> Check:
     name = "The project's tests pass"
     env = _isolated_env(copy.parent)
     here = copy / folder
+    if not command or not command[0]:
+        return Check(name, False, "The configured test command is empty.")
     exe_name = Path(command[0]).name.lower()
     if exe_name.startswith(("python", "pytest", "py.test")) or ("-m" in command and "pytest" in command):
         # Ensure the copied tree shadows any editable install inside the target's .venv.
@@ -942,7 +933,7 @@ def run_all(
 
 def _valid_python(source: str) -> Check:
     try:
-        ast.parse(source)
+        _parse_python(source)
     except (SyntaxError, ValueError) as error:
         return Check("It is valid Python", False, str(error))
     return Check("It is valid Python", True, "Parsed without errors.")

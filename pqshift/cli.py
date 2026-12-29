@@ -32,7 +32,8 @@ def _looks_like_target(arg: str) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
         argv.insert(0, "web")
@@ -183,7 +184,10 @@ def _run(args) -> int:
     sig_labels = {"valid": "signed:valid", "invalid": "signed:INVALID", "unsigned": "unsigned"}
     for entry in entries:
         marker = sig_labels.get(entry.get("signature_status", "unsigned"), "unsigned")
-        print(f"{entry['time']}  {entry['event']:<21} {entry['path']:<24} {entry['by']}  [{marker}]  {entry['draft']}")
+        print(
+            f"{entry.get('time', '')}  {str(entry.get('event', '')):<21} "
+            f"{str(entry.get('path', '')):<24} {entry.get('by', '')}  [{marker}]  {entry.get('draft', '')}"
+        )
     print("The log is intact." if intact else "WARNING: someone has edited the log.")
     return 0 if intact else 1
 
