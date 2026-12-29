@@ -24,13 +24,22 @@ from pqshift.scanner import ScanError, Site
 TEST_TIMEOUT = 600
 SKIP = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".pqshift", "target", ".gradle"}
 SAFE_IMPORTS = {"base64", "hashlib", "hmac", "json", "secrets", "struct", "typing", "collections", "dataclasses"}
-BANNED_CALLS = {"eval", "exec", "compile", "__import__", "__builtins__", "open", "getattr", "setattr", "globals", "vars", "locals", "breakpoint"}
+BANNED_CALLS = {"eval", "exec", "compile", "__import__", "__builtins__", "open", "getattr", "setattr", "delattr", "globals", "vars", "locals", "breakpoint"}
 DANGEROUS_MODULE_ATTRS = {
     "os", "sys", "io", "builtins", "__builtins__", "_os", "_shutil", "shutil", "subprocess", "importlib",
     "_sys", "_io", "codecs", "operator", "inspect", "types", "functools", "_create_fn",
     "posixpath", "ntpath", "ctypes", "pickle", "marshal", "runpy", "pkgutil", "zipimport", "_thread",
     "threading", "multiprocessing", "socket", "http", "urllib",
+    "get_type_hints", "ForwardRef", "_eval_type", "Binding", "bindings", "backends", "ffi", "_ffi", "lib", "_lib", "cffi", "_cffi_backend",
 }
+
+
+def is_allowed_cryptography_module(module: str) -> bool:
+    """Permit public cryptography exception/primitive submodules while blocking CFFI bindings and backends."""
+    return (
+        module in ("cryptography", "cryptography.exceptions", "cryptography.hazmat.primitives")
+        or module.startswith("cryptography.hazmat.primitives.")
+    )
 PQC_CLASSES = {
     "ML-KEM-768": ("MLKEM768PrivateKey", "MLKEM768PublicKey"),
     "ML-KEM-1024": ("MLKEM1024PrivateKey", "MLKEM1024PublicKey"),
@@ -182,7 +191,9 @@ def check_safe(before: str, after: str) -> Check:
     }
     problems = []
     for module in sorted(_imports(tree) - allowed):
-        if module == "os" or module.split(".")[0] in SAFE_IMPORTS | {"cryptography"}:
+        if module == "os" or module.split(".")[0] in SAFE_IMPORTS:
+            continue
+        if module.split(".")[0] == "cryptography" and is_allowed_cryptography_module(module):
             continue
         problems.append(f"imports {module}")
     for node in ast.walk(tree):
@@ -734,7 +745,7 @@ def check_rescan(site: Site, after: str) -> Check:
             f for f in findings
             if not (
                 codeview.is_legacy(codeview.scope_at(after, f.line))
-                or (codeview.is_import(f.snippet) and _python_legacy_only_import(tree, f.line))
+                or _python_legacy_only_import(tree, f.line)
             )
         ]
     else:

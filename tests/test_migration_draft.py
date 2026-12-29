@@ -326,6 +326,7 @@ def test_migration_draft_approve_writes_to_state_and_runs_safely_on_fixture_copy
     # Prepare an isolated copy of sample_bank's legacy_records.json + already-migrated + tampered records
     fixture_data = json.loads((ROOT / "sample_bank" / "tests" / "fixtures" / "legacy_records.json").read_text(encoding="utf-8"))
     # Add an already-migrated card record and a deliberately tampered legacy card record
+    saved_bank = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "bank" or k.startswith("bank.")}
     sys.path.insert(0, str(bank))
     try:
         from bank.card_vault import CardVault
@@ -336,6 +337,9 @@ def test_migration_draft_approve_writes_to_state_and_runs_safely_on_fixture_copy
         fixture_data["keyring"] = kr.export()
     finally:
         sys.path.remove(str(bank))
+        for k in [m for m in sys.modules if m == "bank" or m.startswith("bank.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_bank)
 
     tampered = dict(fixture_data["records"]["card"])
     tampered["last4"] = "0000"  # breaks authentication check
@@ -454,3 +458,38 @@ def test_cli_approve_migration_reports_state_dir_path(tmp_path, monkeypatch, cap
     expected = proj.state_dir / record["path"]
     assert expected.is_file()
     assert f"Applied to {expected}." in out
+
+
+def test_migration_supports_src_layout_valueerror_and_boolean_verify(tmp_path):
+    from pqshift import migrate
+
+    (tmp_path / "src" / "bank").mkdir(parents=True)
+    (tmp_path / "src" / "bank" / "payments.py").write_text("ALG = 'ML-DSA-65'\n", encoding="utf-8")
+    (tmp_path / "pqshift.toml").write_text('[project]\nsource = ["src"]\n', encoding="utf-8")
+    proj = config.load(tmp_path)
+
+    src_script = '''\
+import argparse, json, os
+from pathlib import Path
+from bank.payments import ALG, PaymentSigner
+
+def run(inp: Path, out: Path | None, apply: bool):
+    recs = json.loads(inp.read_text(encoding="utf-8"))
+    signer = PaymentSigner()
+    counts = {"migrated": 0, "skipped": 0, "tampered": 0}
+    for rec in recs:
+        try:
+            signer.verify(rec)
+        except (ValueError, KeyError):
+            counts["tampered"] += 1
+            continue
+        new_rec = signer.sign(rec)
+        if not signer.verify(new_rec):
+            raise ValueError("verify failed")
+        counts["migrated"] += 1
+    if apply and out:
+        os.replace(out.with_suffix(".tmp"), out)
+    return "--apply" and "store_true" and ALG and counts
+'''
+    assert migrate.check_script_safe(proj, "src/bank/payments.py", src_script).passed
+    assert migrate.check_script_contract(src_script).passed

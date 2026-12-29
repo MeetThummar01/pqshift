@@ -84,7 +84,8 @@ def create_app(
 
     def found_ai(refresh: bool = False) -> dict[str, ai_mod.AIStatus]:
         with ai_probe:
-            if refresh or not ai_found:
+            incomplete = ai_mode["now"] != "off" and not (set(ai_mod.NAMES) <= set(ai_found))
+            if refresh or not ai_found or incomplete:
                 ai_found.update(ai_mod.providers(ai_mode["now"]))
             return dict(ai_found)
 
@@ -96,13 +97,14 @@ def create_app(
         chosen = ai_mod.pick(ai_mode["now"], found_ai())
         with lock:
             now = spaces.get("now")
+            mode_now = ai_mode["now"]
         if now is None:
             return
         unread = now.needs_triage
-        now.ai_mode = ai_mode["now"]
+        now.ai_mode = mode_now
         now.bind_ai(chosen)
         with lock:
-            if not (now.ask and unread) or ai_triage["running"]:
+            if spaces.get("now") is not now or opening["running"] or not (now.ask and unread) or ai_triage["running"]:
                 return
             ai_triage.update(running=True, message="", error="")
         threading.Thread(target=_run_triage, args=(now,), daemon=True).start()
@@ -110,7 +112,8 @@ def create_app(
     def _run_triage(now: Workspace) -> None:
         def report_progress(message: str) -> None:
             with lock:
-                ai_triage["message"] = message
+                if spaces.get("now") is now:
+                    ai_triage["message"] = message
 
         try:
             now.triage_ai(report_progress)
@@ -120,6 +123,9 @@ def create_app(
                     ai_triage["error"] = str(err)
         except Exception:
             app.logger.exception("Post-login triage failed")
+            with lock:
+                if spaces.get("now") is now:
+                    ai_triage["error"] = "AI triage stopped because of an error. Refer to the pqshift terminal for the data."
         finally:
             with lock:
                 ai_triage["running"] = False
@@ -287,7 +293,14 @@ def create_app(
             opening_snap, jobs_snap = with_steps()
             approving_snap = {path: trail.view() for path, trail in approving.items()}
             approving_versions = tuple(sorted((path, trail.version) for path, trail in approving.items()))
-            running = opening["running"] or bool(approving) or any(job["running"] for job in jobs.values())
+            running = (
+                opening["running"]
+                or bool(approving)
+                or ai_triage["running"]
+                or ai_setup["running"]
+                or ai_login["running"]
+                or any(job["running"] for job in jobs.values())
+            )
             versions = tuple(sorted((path, trail.version) for path, trail in trails.items()))
             setup_snap = dict(ai_setup)
             login_snap = dict(ai_login)
@@ -300,12 +313,13 @@ def create_app(
                 ai_triage=triage_snap, items=[], jobs={}, approving=approving_snap, log=[], log_intact=True, milestones=None,
             )
         with now._lock:
+            stamp = now.reviews.cache_stamp()
             cache_key = (
                 id(now),
                 date.today().isoformat(),
                 now.project.milestones,
                 now.project.policy.migration_years,
-                now.reviews.cache_stamp(),
+                stamp,
                 tuple(sorted(now.approved_paths())),
                 tuple((s.path, s.legacy_only, s.step, s.review_note, s.action, s.draftable, s.reason, len(s.findings), tuple(s.algorithms)) for s in now.report.sites),
                 (len(now.report.waiting), len(now.report.leave), len(now.report.done), len(now.report.other)),
@@ -360,8 +374,9 @@ def create_app(
             log=entries[::-1], log_intact=intact, jobs=jobs_snap, approving=approving_snap, milestones=ms,
         )
         with lock:
-            state_cache["key"] = cache_key
-            state_cache["body"] = resp.get_data()
+            if not running and spaces.get("now") is now and now.reviews.cache_stamp() == stamp:
+                state_cache["key"] = cache_key
+                state_cache["body"] = resp.get_data()
         return resp
 
     @app.get("/api/jobs")
@@ -650,9 +665,12 @@ def create_app(
         with lock:
             if opening["running"]:
                 raise review.ReviewError("A scan is in progress. Do this again after it is complete.")
-        ai_mod.prefer(provider)
-        if ai_mode["now"] != "auto":
+            if ai_setup["running"] or ai_login["running"] or ai_triage["running"]:
+                raise review.ReviewError("AI reads files, or a sign-in is in progress. Do this again after that is complete.")
+            changed = ai_mode["now"] != "auto"
             ai_mode["now"] = "auto"
+        ai_mod.prefer(provider)
+        if changed:
             found_ai(refresh=True)
         use_ai()
         return jsonify(current_ai())
@@ -845,11 +863,12 @@ def serve(where: str, port: int, ai: str, open_browser: bool = True, model: str 
     print(f"Review page: {address}{extra}  (Ctrl+C to stop)", flush=True)
     if where:
         app.config["OPEN"](where)
+    browser_timer = None
     if open_browser and not antigravity.is_headless():
-        threading.Timer(1.0, webbrowser.open, [address]).start()
+        browser_timer = threading.Timer(1.0, webbrowser.open, [address])
+        browser_timer.start()
 
     def _cleanup(_signum, _frame):
-        antigravity.cancel_active_logins()
         raise SystemExit(0)
 
     if threading.current_thread() is threading.main_thread():
@@ -859,4 +878,6 @@ def serve(where: str, port: int, ai: str, open_browser: bool = True, model: str 
     try:
         app.run(host=host, port=port, threaded=True)
     finally:
+        if browser_timer is not None:
+            browser_timer.cancel()
         antigravity.cancel_active_logins()

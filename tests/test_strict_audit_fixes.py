@@ -347,3 +347,55 @@ def test_web_app_state_concurrency_and_sample_bank(tmp_path):
     finally:
         if sample_dir in sys.path:
             sys.path.remove(sample_dir)
+        for k in [m for m in sys.modules if m == "bank" or m.startswith("bank.")]:
+            sys.modules.pop(k, None)
+
+
+def test_web_ai_found_partial_dict_and_review_atomicity(tmp_path, monkeypatch):
+    from pqshift import ai
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "vault.py").write_text(
+        "from cryptography.hazmat.primitives.asymmetric import rsa\nk = rsa.generate_private_key(65537, 2048)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pqshift.toml").write_text('[project]\nsource = ["app"]\n', encoding="utf-8")
+
+    app = create_app(ai="auto")
+    client = app.test_client()
+    hdr = {"X-Pqshift-Token": app.config["TOKEN"], "Origin": "http://127.0.0.1"}
+
+    monkeypatch.setattr(ai, "preferred", lambda: "claude")
+    st_agy = ai.AIStatus("antigravity", "Antigravity (Google)", True, True, "a@x")
+    st_claude = ai.AIStatus("claude-code", "Claude Code", True, False, "")
+    monkeypatch.setattr(
+        ai,
+        "providers",
+        lambda mode="auto": {"antigravity": st_agy, "claude": st_claude},
+    )
+    monkeypatch.setattr(antigravity, "install", lambda **kw: tmp_path / "agy")
+    monkeypatch.setattr(antigravity, "probe", lambda: st_agy)
+
+    # Trigger setup before any /api/state call populates ai_found; must not crash with KeyError
+    assert client.post("/api/ai/setup", json={}, headers=hdr).status_code == 202
+    for _ in range(100):
+        jobs = client.get("/api/jobs").get_json()
+        if not jobs["ai_setup"]["running"]:
+            break
+        time.sleep(0.02)
+    assert jobs["ai_setup"]["phase"] == "done"
+
+    # review._replace cleans up orphan .tmp on os.replace failure, and is_applied blocks traversal
+    proj = config.load(tmp_path)
+    rev = review.Reviews(proj)
+    with mock.patch("os.replace", side_effect=PermissionError("locked")):
+        with pytest.raises(PermissionError):
+            review._replace(tmp_path / "target.txt", "hello")
+    assert not list(tmp_path.glob(".target.txt.*.tmp"))
+
+    outside = tmp_path.parent / "outside_secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    try:
+        assert rev.is_applied({"status": review.APPROVED, "path": "../outside_secret.txt", "after": "secret"}) is False
+    finally:
+        outside.unlink(missing_ok=True)

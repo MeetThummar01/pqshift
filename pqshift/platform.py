@@ -246,6 +246,7 @@ def _node_clause(clause: str) -> str:
         return CHECK
     lower_verdict = None
     upper_old = False
+    upper_spans_23_or_24 = False
     has_bounded_upper = False
     for op, raw in comparators:
         ver = _version(raw)
@@ -270,8 +271,14 @@ def _node_clause(clause: str) -> str:
                 return OLD
             if maj == 24 and ((op == "<" and minor <= 5) or (op == "<=" and minor < 5)):
                 upper_old = True
+                upper_spans_23_or_24 = True
             elif maj < 24 and op == "<":
                 upper_old = True
+                if (maj, minor) > (23, 0):
+                    upper_spans_23_or_24 = True
+            elif maj == 23 and op == "<=":
+                upper_old = True
+                upper_spans_23_or_24 = True
         else:
             v = _node(ver)
             if op == ">" and ver[0] < 25:
@@ -281,7 +288,7 @@ def _node_clause(clause: str) -> str:
         return OLD
     if has_bounded_upper and upper_old and any(_version(raw)[0] >= 24 for op, raw in comparators if op not in ("<", "<=")):
         return OLD
-    if has_bounded_upper and lower_verdict != OK:
+    if has_bounded_upper and (lower_verdict != OK or upper_spans_23_or_24):
         return CHECK
     return lower_verdict or _node(_version(clause))
 

@@ -328,8 +328,17 @@ def install(
             raise AIError("The Antigravity release data has an unexpected format.")
         acp_args = [str(a) for a in (raw_args or ["acp"])]
         version = str(entry.get("version", "latest"))
+        pinned_version = os.environ.get("PQSHIFT_AGY_VERSION", "").strip()
+        pinned_sha = os.environ.get("PQSHIFT_AGY_SHA256", "").strip()
+        if pinned_version and version != pinned_version:
+            raise AIError(f"Antigravity release version {version!r} does not match pinned {pinned_version!r}.")
         if not SHA256_RE.fullmatch(expected_sha):
             raise AIError("The Antigravity release data does not have a correct SHA-256 checksum.")
+        if pinned_sha:
+            if not SHA256_RE.fullmatch(pinned_sha):
+                raise AIError("PQSHIFT_AGY_SHA256 is not a valid SHA-256 checksum.")
+            if not hmac.compare_digest(expected_sha.lower(), pinned_sha.lower()):
+                raise AIError("The Antigravity release SHA-256 does not match PQSHIFT_AGY_SHA256.")
         if not RELEASE_ID_RE.fullmatch(version):
             version = "release"
 
@@ -954,6 +963,7 @@ class LoginSession:
             while True:
                 rc = proc.poll()
                 if rc is not None:
+                    self._close_pipes(proc)
                     for reader in (self._stdout_thread, self._stderr_thread):
                         if reader is not None:
                             reader.join(timeout=0.5)
@@ -978,18 +988,22 @@ class LoginSession:
 
                 if self._cancelled:
                     _kill_process_tree(proc)
+                    self._close_pipes(proc)
                     self._finish_cancelled()
                     return
                 if self.mode == "code" and not has_url and now > url_deadline:
                     _kill_process_tree(proc)
+                    self._close_pipes(proc)
                     self._finish_error(f"{self.cli} did not give a {self.brand} sign-in link.")
                     return
                 if exchange_deadline is not None and now > exchange_deadline:
                     _kill_process_tree(proc)
+                    self._close_pipes(proc)
                     self._finish_error("The check of the code did not complete in time.")
                     return
                 if now > deadline:
                     _kill_process_tree(proc)
+                    self._close_pipes(proc)
                     self._finish_error(f"The {self.brand} sign-in did not complete in 5 minutes.")
                     return
                 time.sleep(0.1)
@@ -1074,11 +1088,21 @@ class LoginSession:
         except (OSError, ValueError) as error:
             self._finish_error(f"pqshift cannot send the code to {self.cli}. {error}")
 
+    @staticmethod
+    def _close_pipes(proc: subprocess.Popen) -> None:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
     def cancel(self) -> None:
         self._cancelled = True
         proc = self._proc
         if proc:
             _kill_process_tree(proc)
+            self._close_pipes(proc)
         self._finish_cancelled()
 
     def wait(self, timeout: float = LOGIN_TIMEOUT + 10.0) -> AIStatus:

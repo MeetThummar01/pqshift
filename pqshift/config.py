@@ -101,10 +101,18 @@ def _iso_date(value, where: str) -> date:
     raise ConfigError(f"{where} must be an ISO date (YYYY-MM-DD).")
 
 
+_TOP_KEYS = {"project", "policy", "milestones", "asset"}
+_PROJECT_KEYS = {"name", "source", "test_command"}
+_ASSET_KEYS = {"path", "data", "sensitivity", "protect_years", "exposure", "stored", "owner"}
+
+
 def _asset(entry: dict) -> Asset:
     path = entry.get("path")
     if not isinstance(path, str) or not path.strip():
         raise ConfigError("Each [[asset]] must have a path.")
+    unknown = set(entry) - _ASSET_KEYS
+    if unknown:
+        raise ConfigError(f"[[asset]] for {path} has an unknown setting: {', '.join(sorted(unknown))}.")
     data = entry.get("data", path)
     if not isinstance(data, str):
         raise ConfigError(f"data for {path} must be text.")
@@ -150,9 +158,18 @@ def load(root: Path | str, name: str = "", state: Path | None = None, run_tests:
     except tomllib.TOMLDecodeError as error:
         raise ConfigError(f"{path} is not a correct TOML file: {error}") from None
 
+    unknown_top = set(raw) - _TOP_KEYS
+    if unknown_top:
+        raise ConfigError(f"pqshift.toml has an unknown section: {', '.join(sorted(unknown_top))}.")
+
     project = raw.get("project", {})
     if not isinstance(project, dict):
         raise ConfigError("[project] must be a table.")
+    unknown_project = set(project) - _PROJECT_KEYS
+    if unknown_project:
+        raise ConfigError(f"[project] has an unknown setting: {', '.join(sorted(unknown_project))}.")
+    if "name" in project and not isinstance(project["name"], str):
+        raise ConfigError("[project] name must be text.")
     for key in ("source", "test_command"):
         value = project.get(key, [])
         if not isinstance(value, list) or not all(isinstance(part, str) for part in value):

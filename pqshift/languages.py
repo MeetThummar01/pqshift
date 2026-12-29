@@ -39,7 +39,7 @@ PEM export and import work as for other keys. If the project's Node version is o
   ml_kem768.keygen() -> { publicKey, secretKey }; ml_kem768.encapsulate(publicKey) -> { cipherText, sharedSecret };
   ml_kem768.decapsulate(cipherText, secretKey); ml_dsa65.sign(message, secretKey); ml_dsa65.verify(signature, message, publicKey)""",
     r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|interface|type|enum)\s+(\w+)|\bexports\.(\w+)\s*=",
-    r"child_process|\beval\s*\(|new Function\s*\(|\bfs\.\w+\s*\(|\bfetch\s*\(|\brequire\(\s*[^'\"\s]",
+    r"child_process|\beval\b|\bFunction\s*\(|\bfs\.\w+\s*\(|\bfetch\s*\(|\bimport\s*\(|\brequire\(\s*[^'\"\s]|['\"](?:node:)?(?:fs|fs/promises|child_process|vm|net|http|https|dgram|worker_threads|module)['\"]|\bprocess\.(?:getBuiltinModule|binding|dlopen|mainModule)\b",
 )
 
 _JVM_API = """\

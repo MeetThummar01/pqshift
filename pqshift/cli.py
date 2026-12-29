@@ -19,9 +19,13 @@ FAIL_ON_BANDS = {
 }
 
 
+_WEB_FLAGS = ("--host", "--port", "--no-browser", "--ai", "--model")
+
+
 def _looks_like_target(arg: str) -> bool:
     return (
-        arg.startswith("-")
+        arg in _WEB_FLAGS
+        or any(arg.startswith(flag + "=") for flag in ("--host", "--port", "--ai", "--model"))
         or bool(target.GITHUB.match(arg))
         or Path(arg).expanduser().exists()
         or "/" in arg

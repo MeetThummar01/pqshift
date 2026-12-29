@@ -352,3 +352,8 @@ def test_target_which_ignores_cwd_and_config_validates_asset_strings(tmp_path, m
         (tmp_path / "pqshift.toml").write_text(bad_toml, encoding="utf-8")
         with pytest.raises(config.ConfigError):
             config.load(tmp_path)
+
+
+def test_cli_unknown_flag_does_not_launch_web(capsys):
+    assert cli.main(["--version"]) == 2
+    assert "unknown command '--version'" in capsys.readouterr().err

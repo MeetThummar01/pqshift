@@ -59,7 +59,7 @@ CRYPTO_LIBRARY = re.compile(
 )
 _SAFE_NODE_ENGINES = re.compile(r'"node"\s*:\s*"[\d.>=^~<| *x-]+"', re.I)
 BUILD_UNSAFE = re.compile(
-    r"\b(?:curl|wget)\b|(?:https?|ftp)://|git\+|ssh://|\bfile:|(?:github|gitlab|bitbucket):|\$\(|[|;&`]|\bpath\s*="
+    r"\b(?:curl|wget)\b|(?:https?|ftp)://|git\+|ssh://|\bfile:|(?:github|gitlab|bitbucket):|\bnpm:(?!\s*\")|\$\(|[|;&`]|\bpath\s*="
     r"|\"(?:(?:pre|post)\w+|install|prepare|prepack|prepublish\w*)\"\s*:",
     re.I,
 )
@@ -143,7 +143,7 @@ def check_syntax(path: str, before: str, after: str) -> Check:
             except (OSError, subprocess.TimeoutExpired):
                 pass
     if _unbalanced(after) > _unbalanced(before):
-        return Check(name, False, "The brackets don't match up.")
+        return Check(name, False, "The brackets do not match.")
     return Check(name, True, "The brackets match. It has not been compiled, so compile it before release.")
 
 
@@ -258,6 +258,58 @@ def check_setting(site: Site, before: str, after: str) -> Check:
     return Check(name, True, "No findings left in this file.")
 
 
+_PKG_ALLOWED_TOP = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "engines"}
+_PKG_DEP_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+_PKG_UNSAFE_SPEC = re.compile(r"^(?:npm|file|git\+[\w-]+|git|https?|ftp|ssh|github|gitlab|bitbucket|workspace):|/|\$\(|[|;&`#]", re.I)
+_PKG_SAFE_ENGINES = re.compile(r"^[\d.>=^~<| *x-]+$")
+
+
+def _check_package_json_edit(edit: Edit) -> list[str]:
+    try:
+        old_data = json.loads(edit.before) if edit.before.strip() else {}
+        new_data = json.loads(edit.after)
+    except ValueError as error:
+        return [f"{edit.path} is not valid JSON: {error}"]
+    if not isinstance(old_data, dict) or not isinstance(new_data, dict):
+        return [f"{edit.path} must contain a JSON object"]
+    problems: list[str] = []
+    for key in set(old_data) | set(new_data):
+        if old_data.get(key) == new_data.get(key):
+            continue
+        if key not in _PKG_ALLOWED_TOP:
+            problems.append(f"{edit.path} modifies disallowed section {key!r}")
+    engines = new_data.get("engines")
+    if engines != old_data.get("engines"):
+        if engines is None:
+            problems.append(f"{edit.path} removes engines constraint")
+        elif not isinstance(engines, dict):
+            problems.append(f"{edit.path} has invalid engines block")
+        else:
+            for k, v in engines.items():
+                if k not in ("node", "npm", "yarn", "pnpm") or not isinstance(v, str) or not _PKG_SAFE_ENGINES.match(v):
+                    problems.append(f"{edit.path} has unsafe engine constraint {k!r}")
+    for section in _PKG_DEP_KEYS:
+        old_deps = old_data.get(section) or {}
+        new_deps = new_data.get(section)
+        if new_deps is None:
+            continue
+        if not isinstance(old_deps, dict) or not isinstance(new_deps, dict):
+            problems.append(f"{edit.path} has invalid {section}")
+            continue
+        for pkg, spec in new_deps.items():
+            if old_deps.get(pkg) == spec:
+                continue
+            if not isinstance(pkg, str) or not isinstance(spec, str):
+                problems.append(f"{edit.path} has non-string dependency {pkg!r}")
+                continue
+            if pkg not in old_deps and not CRYPTO_LIBRARY.search(json.dumps(pkg)):
+                problems.append(f"{edit.path} gains `{pkg}: {spec}`")
+                continue
+            if _PKG_UNSAFE_SPEC.search(spec.strip()):
+                problems.append(f"{edit.path} has unsafe version specifier for {pkg!r}")
+    return problems
+
+
 def check_build_files(edits: list[Edit]) -> Check:
     """A build file can pull in any code, so only version changes and known crypto libraries pass."""
     name = BUILD
@@ -267,6 +319,9 @@ def check_build_files(edits: list[Edit]) -> Check:
 
     problems = []
     for edit in edits:
+        if PurePosixPath(edit.path).name.lower() == "package.json":
+            problems.extend(_check_package_json_edit(edit))
+            continue
         old = [line.strip() for line in edit.before.splitlines()]
         shapes = {shape(line) for line in old}
         for line in (line.strip() for line in edit.after.splitlines()):

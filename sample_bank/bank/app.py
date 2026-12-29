@@ -62,7 +62,10 @@ def create_app() -> Flask:
     def add_card():
         customer = current_customer()
         number = _json_object().get("number")
-        if not isinstance(number, str) or len(number.strip()) < 4:
+        if not isinstance(number, str):
+            abort(400)
+        number = number.strip()
+        if len(number) < 4:
             abort(400)
         record = cards.store(number)
         saved_cards.setdefault(customer, []).append(record)

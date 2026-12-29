@@ -81,3 +81,7 @@ def test_platform_node_ranges_cargo_lock_and_compose_defaults():
 
     compose = "services:\n  api:\n    image: ${API_IMAGE:-node:20-alpine}\n"
     assert platform.read_file("compose.yaml", compose)[0].verdict == platform.OLD
+
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.0 <24.5.0"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.0 <24"}, "dependencies": {"x": "1"}}')[0].verdict == platform.CHECK
+    assert platform.read_file("package.json", '{"engines": {"node": ">=22.20.0 <23.0.0"}, "dependencies": {"x": "1"}}')[0].verdict == platform.OK

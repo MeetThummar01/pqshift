@@ -48,7 +48,7 @@ class ClaudeLoginSession(antigravity.LoginSession):
 def login() -> AIStatus:
     """Sign in from a terminal. Claude Code talks to the person itself."""
     try:
-        done = subprocess.run([find(), "auth", "login"], timeout=antigravity.LOGIN_TIMEOUT)
+        done = subprocess.run(claude._cli_command(find(), "auth", "login"), timeout=antigravity.LOGIN_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise AIError("The Claude sign-in did not complete in 5 minutes.") from None
     except OSError as error:

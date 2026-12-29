@@ -36,7 +36,7 @@ def headline(ranked: list[Ranked], report: Report) -> str:
     if not todo:
         if report.waiting:
             return "You cannot change these files now. Other companies must change first."
-        return "The scan found no old encryption. The code does not use RSA or ECC, and the version files show no connection without protection."
+        return "The scan found no old encryption. The code has no RSA or ECC, and no unprotected connections."
     if not code:
         return "The code does not use RSA or ECC. Only the connections to other systems must change."
     bands = Counter(r.band for r in todo)
@@ -62,7 +62,7 @@ def write(
     out += [
         "## Proposed RBI milestones (not final rules)",
         "",
-        ms["notice"] + ' Priority covers the "Fix now" band; wider adoption covers all other items.',
+        ms["notice"] + " Priority covers the top-urgency band. Wider adoption covers all other items.",
         "",
         "| Milestone | Scope | Deadline | Total | Upgraded | Remaining | Days left | Status |",
         "|---|---|---|---|---|---|---|---|",
@@ -87,7 +87,7 @@ def write(
             out += [f"### {_code(item.site.path)}", "", f"Line {first.line}: {_plain(first.message)}", ""]
             out += [f"- {part.label}, {part.points} of {part.out_of}: {_plain(part.reason)}" for part in item.parts] + [""]
     if report.waiting:
-        out += ["## Waiting for others", "", "You can't finish these alone. Ask each party for its date.", ""]
+        out += ["## Waiting for others", "", "You cannot finish these alone. Ask each party for its date.", ""]
         for reason, paths in groups(report.waiting):
             shown = ", ".join(_code(p) for p in paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
             out.append(f"- {_plain(reason)} {len(paths)} {'file' if len(paths) == 1 else 'files'}: {shown}")

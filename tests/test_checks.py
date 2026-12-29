@@ -475,5 +475,25 @@ def test_check_safe_blocks_builtins_and_stdlib_reexports():
         "from typing import sys\ndef f(x):\n    return sys.exit(1)\n",
         "import typing\ndef f(x):\n    return typing.sys.exit(1)\n",
         "import dataclasses\ndef f(x):\n    return dataclasses.sys.modules\n",
+        "import typing\ndef f(x):\n    return typing.get_type_hints(f)\n",
+        "from typing import ForwardRef\ndef f(x):\n    return ForwardRef('1+1')\n",
+        "from cryptography.hazmat.bindings.openssl.binding import Binding\ndef f(x):\n    return Binding.ffi\n",
+        "from cryptography.hazmat.backends.openssl import backend\ndef f(x):\n    return backend._ffi\n",
     ):
         assert not checks.check_safe(before, bad).passed, bad
+
+
+def test_check_rescan_handles_multiline_legacy_only_imports():
+    site = Site("app/vault.py", [], ["RSA"], ["encryption"])
+    code = (
+        "from cryptography.hazmat.primitives.asymmetric import (\n"
+        "    mlkem,\n"
+        "    rsa,\n"
+        ")\n"
+        "def seal(pub: mlkem.MLKEM768PublicKey, data: bytes) -> bytes:\n"
+        "    s, ct = pub.encapsulate()\n"
+        "    return ct\n"
+        "def _legacy_open(pem: bytes):\n"
+        "    return isinstance(pem, rsa.RSAPrivateKey)\n"
+    )
+    assert checks.check_rescan(site, code).passed

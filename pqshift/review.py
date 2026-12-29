@@ -213,8 +213,9 @@ class Reviews:
         if not isinstance(path, str):
             return False
         try:
-            return (self.project.root / path).read_bytes().decode("utf-8") == record.get("after")
-        except (OSError, UnicodeDecodeError):
+            target_path = _safe_target(self.project.root, path)
+            return target_path.read_bytes().decode("utf-8") == record.get("after")
+        except (ReviewError, OSError, UnicodeDecodeError):
             return False
 
     def approved(self) -> list[dict]:
@@ -478,8 +479,15 @@ def _safe_target(root: Path, rel: str) -> Path:
 def _replace(path, text: str) -> None:
     """Write a file in one step, so a crash can't leave half of it behind."""
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    temporary.write_bytes(text.encode("utf-8"))
-    os.replace(temporary, path)
+    try:
+        temporary.write_bytes(text.encode("utf-8"))
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @contextmanager
