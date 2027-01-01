@@ -83,19 +83,19 @@ export async function refresh() {
 function follow() {
   const { state } = store;
   if (timer || !state || !(isBusy(state) || ui.sending === "approve")) return;
-  timer = setTimeout(async () => {
+  const scheduled = setTimeout(async () => {
     const mine = epoch;
     let now;
     try {
       now = await call("/api/jobs");
       if (mine !== epoch) {
-        timer = null;
+        if (timer === scheduled) timer = null;
         return;
       }
       if (misses) ui.notice = "";
       misses = 0;
     } catch (error) {
-      timer = null;
+      if (timer === scheduled) timer = null;
       if (mine !== epoch) return;
       misses += 1;
       if (misses === 3) ui.notice = error.message;
@@ -103,7 +103,7 @@ function follow() {
       follow();
       return;
     }
-    timer = null;
+    if (timer === scheduled) timer = null;
     if (mine !== epoch) return;
     const before = store.state;
     const ended = (before.opening.running && !now.opening.running)
@@ -118,6 +118,7 @@ function follow() {
     store.render();
     follow();
   }, 800);
+  timer = scheduled;
 }
 
 /** Do something the person asked for, and say so if it fails. */

@@ -33,12 +33,23 @@ _STRING_OR_COMMENT_HASH_ALL = re.compile(
     r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*|\s+)#[^\n]*)',
     re.M,
 )
+_STRING_OR_COMMENT_NO_HASH = re.compile(
+    r'(r(#*)"[\s\S]*?"\2|R"([^()\s\\]{0,16})\([\s\S]*?\)\3"|@"(?:""|[^"])*"|"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*"|`(?:\\.|[^`\\])*`)|'
+    r'(/\*[\s\S]*?\*/|(?<!:)//[^\n]*|<!--[\s\S]*?-->|(?:^\s*)#![^\n]*)',
+    re.M,
+)
 _DIRECTIVE_LANGUAGES = (languages.C, languages.RUST, languages.CSHARP)
 
 
 def _strip_comments(text: str, path: str = "") -> str:
     """Remove comments while keeping string literals and line numbers intact."""
-    pattern = _STRING_OR_COMMENT if languages.of(path) in _DIRECTIVE_LANGUAGES else _STRING_OR_COMMENT_HASH_ALL
+    language = languages.of(path)
+    if language in _DIRECTIVE_LANGUAGES:
+        pattern = _STRING_OR_COMMENT
+    elif language is languages.NODE:
+        pattern = _STRING_OR_COMMENT_NO_HASH
+    else:
+        pattern = _STRING_OR_COMMENT_HASH_ALL
     return pattern.sub(lambda m: m[1] if m[1] is not None else "\n" * m[4].count("\n"), text)
 WEAKER = re.compile(r"ML[-_]?KEM[-_]?512|ML[-_]?DSA[-_]?44", re.I)
 KEM, DSA = re.compile(r"ML[-_]?KEM", re.I), re.compile(r"ML[-_]?DSA", re.I)

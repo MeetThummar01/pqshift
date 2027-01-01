@@ -290,6 +290,42 @@ def test_review_approve_rollback_on_oserror_and_malformed_log(project, monkeypat
     assert entries == [] and intact is False
 
 
+def test_review_rollback_keeps_newer_file_content(project, monkeypatch):
+    from pqshift.scanner import Site
+
+    tested = project.with_tests(False)
+    original = "[project]\nname = 'x'\n"
+    newer = "[project]\nname = 'edited elsewhere'\n"
+    (project.root / "pyproject.toml").write_bytes(original.encode("utf-8"))
+    site = Site("app/vault.py", [], ["RSA"], ["encryption"])
+    draft = drafter.Draft(
+        PQC_VAULT,
+        "Moved to ML-KEM.",
+        [],
+        [],
+        [checks.Check("ok", True, "ok")],
+        1,
+        "test",
+        edits=(checks.Edit("pyproject.toml", original, original + "dependencies = ['cryptography>=51']\n"),),
+    )
+    reviews = review.Reviews(tested)
+    record = reviews.save(site, RSA_VAULT, draft)
+    orig_replace = review._replace
+    calls = {"n": 0}
+
+    def edit_then_fail(path, text):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            (project.root / "pyproject.toml").write_bytes(newer.encode("utf-8"))
+            raise OSError("disk full")
+        return orig_replace(path, text)
+
+    monkeypatch.setattr(review, "_replace", edit_then_fail)
+    with pytest.raises(review.ReviewError, match="newer file content was kept"):
+        reviews.approve(record["id"], "Priya", record["after_sha256"])
+    assert (project.root / "pyproject.toml").read_text(encoding="utf-8") == newer
+
+
 def test_state_cache_matches_uncached_bytes_and_invalidates_on_draft_or_log_change(project):
     site = scanner.scan(project)[0]
     reviews = review.Reviews(project)
@@ -633,7 +669,7 @@ globalThis.fetch = async (url) => ({{
   json: async () => url === "/api/open" ? {{ running: true, error: "" }} : structuredClone(state),
 }});
 await import("{static_dir}/app.js");
-const {{ store, ui, openProject, ai }} = await import("{static_dir}/store.js");
+const {{ store, ui, openProject, ai, refresh, attempt }} = await import("{static_dir}/store.js");
 const {{ startAI, aiScreen }} = await import("{static_dir}/work.js");
 await new Promise((r) => setTimeout(r, 30));
 
@@ -668,6 +704,42 @@ globalThis.fetch = async (url, opts) => {{
 ui.wish = {{ point: "Check hkdf", text: "   " }};
 await youScreen().kids.find((k) => k.tag === "form").props.onsubmit({{ preventDefault() {{}}, submitter: {{ name: "only" }} }});
 if (!rejectBody || rejectBody.reason !== "") throw new Error("expected empty reason for whitespace wish");
+
+// An older in-flight poll must not clear a newer poll timer.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const timers = new Map();
+let nextTimer = 0;
+globalThis.setTimeout = (callback) => {{
+  const id = ++nextTimer;
+  timers.set(id, callback);
+  return id;
+}};
+globalThis.clearTimeout = (id) => timers.delete(id);
+state.jobs["bank/kyc.py"] = {{ running: true, message: "", error: "", steps: [] }};
+let resolveOldPoll;
+globalThis.fetch = async (url) => {{
+  if (url === "/api/jobs") return new Promise((resolve) => {{ resolveOldPoll = resolve; }});
+  return {{ ok: true, status: 200, json: async () => structuredClone(state) }};
+}};
+await refresh();
+const [oldId] = timers.keys();
+const oldCallback = timers.get(oldId);
+timers.delete(oldId);
+const oldPoll = oldCallback();
+await refresh();
+const beforeOldResponse = timers.size;
+resolveOldPoll({{ ok: true, status: 200, json: async () => structuredClone(state) }});
+await oldPoll;
+let releaseAttempt;
+const pendingAttempt = attempt("probe", () => new Promise((resolve) => {{ releaseAttempt = resolve; }}));
+await Promise.resolve();
+if (timers.size !== beforeOldResponse) throw new Error("stale poll cleared the newer timer");
+releaseAttempt();
+await pendingAttempt;
+timers.clear();
+globalThis.setTimeout = realSetTimeout;
+globalThis.clearTimeout = realClearTimeout;
 """
     res = subprocess.run([node, "--input-type=module"], input=script, capture_output=True, text=True, timeout=15)
     assert res.returncode == 0, res.stderr or res.stdout

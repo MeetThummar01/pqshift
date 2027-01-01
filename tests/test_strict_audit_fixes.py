@@ -70,7 +70,8 @@ def test_checks_other_raw_strings_hash_comments_and_build_files():
     assert not checks_other.check_safe("a.rs", "", rust_code).passed
 
     js_site = Site("a.js", [Finding("a.js", 1, "r", "RSA", "kem", "high", "m", "")], ["data"], [codeview.ENCRYPTS])
-    assert not checks_other.check_replacement(js_site, "export function f() { return 1; }\n#if ML-KEM-768\n").passed
+    assert "#key" in checks_other._strip_comments("class C { #key; }\n", "a.js")
+    assert not checks_other.check_replacement(js_site, "export function f() { return 1; }\n// ML-KEM-768\n").passed
 
     assert checks_other.check_build_files([
         drafter.Edit("package.json", '{"engines": {"node": ">=18"}}', '{"engines": {"node": ">=22.20 || >=24.5"}}')
@@ -112,6 +113,14 @@ def test_checks_python_closures_async_await_interface_and_test_plan(tmp_path, mo
         "    return isinstance(sk, rsa.RSAPrivateKey)\n"
     )
     assert checks._python_legacy_only_import(ast.parse(mixed_import), 1)
+    exported_import = ast.parse(
+        "from Crypto.PublicKey import RSA\n"
+        "from cryptography.hazmat.primitives.asymmetric import rsa\n"
+        '__all__ = ["RSA"]\n'
+        "def _legacy_read(data, key: rsa.RSAPrivateKey):\n"
+        "    return RSA.import_key(data)\n"
+    )
+    assert not codeview.legacy_only_import(exported_import, 1)
 
     monkeypatch.setattr(target, "which", lambda name: "C:\\nodejs\\npm.CMD" if name == "npm" else None)
     configured = config.Project(root=tmp_path, source=(".",), test_command=("npm", "test"), policy=config.Policy(), assets={})

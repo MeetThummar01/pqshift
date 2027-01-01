@@ -82,7 +82,7 @@ EXTRA = [
 
 NOT_LIVE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|__mocks__|specs?|e2e|testdata|test-?fixtures?|fixtures?|mocks?|examples?|demos?|samples?|docs?|benchmarks?|test-?utils?)/|"
-    r"(?:^|/)src/\w*[tT]est\w*/|(?:^|/)test_[^/]+$|[._-](?:test|tests|spec|stories|e2e)\.[^/]+$|(?:Tests?|IT|Spec|TestCase)\.(?:java|kt|cs|swift|php|scala)$|"
+    r"(?:^|/)src/(?:test|tests|androidTest|test-?fixtures?)/|(?:^|/)test_[^/]+$|[._-](?:test|tests|spec|stories|e2e)\.[^/]+$|(?:Tests?|IT|Spec|TestCase)\.(?:java|kt|cs|swift|php|scala)$|"
     r"(?:^|/)(?:conftest\.py|pqshift\.toml)$|\.(?:md|mdx|rst|adoc|txt|csr)$|[\w.]+[._]Tests?/|(?:^|/)(?:Unit|Integration)Tests?/"
 )
 

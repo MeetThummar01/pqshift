@@ -336,6 +336,18 @@ def test_target_which_ignores_cwd_and_config_validates_asset_strings(tmp_path, m
     import os
     import sys
 
+    default_dir = tmp_path / "default-bin"
+    default_dir.mkdir()
+    executable = default_dir / ("git.exe" if sys.platform == "win32" else "git")
+    executable.write_text("", encoding="utf-8")
+    if sys.platform != "win32":
+        executable.chmod(0o755)
+    monkeypatch.setattr(target.os, "defpath", str(default_dir))
+    monkeypatch.delenv("PATH", raising=False)
+    if sys.platform == "win32":
+        monkeypatch.setenv("PATHEXT", ".EXE")
+    assert os.path.normcase(target.which("git")) == os.path.normcase(str(executable))
+
     if sys.platform == "win32":
         rogue = tmp_path / "rogue"
         rogue.mkdir()

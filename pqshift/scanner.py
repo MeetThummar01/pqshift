@@ -334,7 +334,14 @@ _STRING_EXTRA = {"pqshift-algorithm-name", "pqshift-noble-curves", "secp256k1-us
 
 
 def _strip_strings(text: str) -> str:
-    return _STRING_LITERAL.sub(lambda m: '""' + "\n" * m[0].count("\n"), text)
+    def replace(match: re.Match[str]) -> str:
+        literal = match[0]
+        if literal.startswith("`"):
+            expressions = re.findall(r"(?<!\\)\$\{([^{}]*)\}", literal)
+            return "\n".join(expressions) + "\n" * literal.count("\n")
+        return '""' + "\n" * literal.count("\n")
+
+    return _STRING_LITERAL.sub(replace, text)
 
 
 def _extra(path: str, text: str) -> list[Finding]:

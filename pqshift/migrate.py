@@ -264,42 +264,92 @@ def check_script_contract(code: str) -> Check:
                     return True
         return False
 
-    read_vars: set[str] = set()
-    verify_vars: set[str] = set()
+    record_vars: set[str] = set()
+    source_vars: set[str] = set()
+    verified_vars: set[str] = set()
+
+    def _loaded_names(expr: ast.AST) -> set[str]:
+        return {
+            sub.id
+            for sub in ast.walk(expr)
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
+        }
+
+    def _call_name(call: ast.Call) -> str:
+        if isinstance(call.func, ast.Attribute):
+            return call.func.attr
+        if isinstance(call.func, ast.Name):
+            return call.func.id
+        return ""
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and _has_read_call(node.value):
-            is_verify = _has_read_call(node.value, {"verify"})
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    read_vars.add(target.id)
-                    if is_verify:
-                        verify_vars.add(target.id)
-        elif isinstance(node, ast.AnnAssign) and node.value is not None and isinstance(node.target, ast.Name) and _has_read_call(node.value):
-            read_vars.add(node.target.id)
-            if _has_read_call(node.value, {"verify"}):
-                verify_vars.add(node.target.id)
-        elif isinstance(node, ast.NamedExpr) and _has_read_call(node.value):
-            read_vars.add(node.target.id)
-            if _has_read_call(node.value, {"verify"}):
-                verify_vars.add(node.target.id)
+        if isinstance(node, ast.Assign):
+            targets = [target.id for target in node.targets if isinstance(target, ast.Name)]
+            value = node.value
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            targets = [node.target.id] if isinstance(node.target, ast.Name) else []
+            value = node.value
+        else:
+            continue
+        if value is None:
+            continue
+        for call in (sub for sub in ast.walk(value) if isinstance(sub, ast.Call)):
+            if _call_name(call) in {"store", "encrypt", "seal", "wrap"}:
+                record_vars.update(targets)
+                for arg in (*call.args, *(keyword.value for keyword in call.keywords)):
+                    source_vars.update(_loaded_names(arg))
+            if _call_name(call) in read_ops and any(
+                name in record_vars
+                for arg in (*call.args, *(keyword.value for keyword in call.keywords))
+                for name in _loaded_names(arg)
+            ):
+                verified_vars.update(targets)
 
-    def _has_read_expr(expr: ast.AST) -> bool:
-        if _has_read_call(expr):
-            return True
-        return any(isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in read_vars for sub in ast.walk(expr))
+    def _has_new_record_read(expr: ast.AST) -> bool:
+        return any(
+            _call_name(sub) in read_ops
+            and any(
+                name in record_vars
+                for arg in (*sub.args, *(keyword.value for keyword in sub.keywords))
+                for name in _loaded_names(arg)
+            )
+            for sub in ast.walk(expr)
+            if isinstance(sub, ast.Call)
+        ) or bool(_loaded_names(expr) & verified_vars)
 
-    def _has_verify_truthiness(expr: ast.AST) -> bool:
-        if _has_read_call(expr, {"verify"}):
-            return True
-        return any(isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in verify_vars for sub in ast.walk(expr))
+    def _has_source_plaintext(expr: ast.AST) -> bool:
+        return bool(_loaded_names(expr) & source_vars)
 
-    has_round_trip = any(
-        (
-            isinstance(node, ast.Compare)
-            and any(isinstance(op, (ast.NotEq, ast.Eq)) for op in node.ops)
-            and (_has_read_expr(node.left) or any(_has_read_expr(c) for c in node.comparators))
+    def _is_round_trip_compare(node: ast.Compare) -> bool:
+        if not any(isinstance(op, (ast.NotEq, ast.Eq)) for op in node.ops):
+            return False
+        operands = [node.left, *node.comparators]
+        return any(
+            (
+                _has_new_record_read(left) and _has_source_plaintext(right)
+            )
+            or (
+                _has_source_plaintext(left) and _has_new_record_read(right)
+            )
+            for left, right in zip(operands, operands[1:])
         )
-        or (isinstance(node, (ast.If, ast.Assert)) and _has_verify_truthiness(node.test))
+
+    write_lines = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _call_name(node) == "replace"
+    ]
+    first_write = min(write_lines, default=float("inf"))
+    has_round_trip = any(
+        getattr(node, "lineno", 0) < first_write
+        and (
+            (isinstance(node, ast.Compare) and _is_round_trip_compare(node))
+            or (
+                isinstance(node, (ast.If, ast.Assert))
+                and _has_new_record_read(node.test)
+                and _has_source_plaintext(node.test)
+            )
+        )
         for node in ast.walk(tree)
     )
     if not has_round_trip:

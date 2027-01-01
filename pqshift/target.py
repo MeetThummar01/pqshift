@@ -27,7 +27,11 @@ def which(name: str) -> str | None:
             return None
         if sys.platform != "win32" or (Path(res).is_absolute() and Path(res).parent.resolve() != Path.cwd().resolve()):
             return res
-    path_dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d != "."]
+    path_dirs = [
+        d
+        for d in os.environ.get("PATH", os.defpath).split(os.pathsep)
+        if d and d != "."
+    ]
     if not path_dirs:
         return None
     if sys.platform != "win32":

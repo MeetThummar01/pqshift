@@ -283,6 +283,7 @@ class _PqcUsageAnalyzer:
         self.assigned_keys: dict[tuple[str, str], tuple[str, int]] = {}
         self.used_assigned_keys: set[tuple[str, str]] = set()
         self.discarded_keys: list[tuple[str, int]] = []
+        self.scope_bindings: dict[str, set[str]] = {}
         self.func_returns: dict[str, str] = {}
         self._collect_imports()
 
@@ -443,6 +444,47 @@ class _PqcUsageAnalyzer:
             env[arg.arg] = next(iter(ann_algs)) if len(ann_algs) == 1 else "param"
         return env, self_names
 
+    def _function_bindings(self, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        bindings = {
+            arg.arg
+            for arg in (
+                *fn.args.posonlyargs,
+                *fn.args.args,
+                *fn.args.kwonlyargs,
+                *([fn.args.vararg] if fn.args.vararg else []),
+                *([fn.args.kwarg] if fn.args.kwarg else []),
+            )
+        }
+        global_names: set[str] = set()
+        nonlocal_names: set[str] = set()
+
+        def visit(node: ast.AST) -> None:
+            if node is not fn and isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+            ):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bindings.add(node.name)
+                return
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bindings.add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                bindings.update(
+                    alias.asname
+                    or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+                    for alias in node.names
+                )
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bindings.add(node.name)
+            elif isinstance(node, ast.Global):
+                global_names.update(node.names)
+            elif isinstance(node, ast.Nonlocal):
+                nonlocal_names.update(node.names)
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        visit(fn)
+        return bindings - global_names - nonlocal_names
+
     def _bind_targets(
         self,
         targets: list[ast.AST],
@@ -578,7 +620,9 @@ class _PqcUsageAnalyzer:
             if codeview.is_legacy(".".join(next_scope)):
                 return
             fn_env, fn_self = self._fn_env(node, env, in_class=bool(scope) and bool(self_names))
-            self._walk_stmts(node.body, next_scope, fn_env, class_attrs, fn_self, ".".join(next_scope))
+            function_scope = ".".join(next_scope)
+            self.scope_bindings[function_scope] = self._function_bindings(node)
+            self._walk_stmts(node.body, next_scope, fn_env, class_attrs, fn_self, function_scope)
             return
 
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
@@ -619,11 +663,17 @@ class _PqcUsageAnalyzer:
         scope_id: str,
     ) -> None:
         if isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
-            for cand in [".".join(scope[:i]) for i in range(len(scope), 0, -1)] + ["module"]:
+            for cand in (".".join(scope[:i]) for i in range(len(scope), 0, -1)):
                 key = (cand, expr.id)
                 if key in self.assigned_keys:
                     self.used_assigned_keys.add(key)
                     break
+                if expr.id in self.scope_bindings.get(cand, set()):
+                    break
+            else:
+                key = ("module", expr.id)
+                if key in self.assigned_keys:
+                    self.used_assigned_keys.add(key)
         elif isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
             if isinstance(expr.value, ast.Name) and expr.value.id in self_names and scope:
                 class_key = (".".join(scope[:-1]), f"self.{expr.attr}")

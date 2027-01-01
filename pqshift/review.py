@@ -312,7 +312,7 @@ class Reviews:
                     targets = [(_safe_target(self.project.root, edit.path), edit.before, edit.after) for edit in edits]
                     targets.append((_safe_target(self.project.root, record["path"]), record["before"], record["after"]))
                 original_record = dict(record)
-                written: list[tuple[Path, str, bool]] = []
+                written: list[tuple[Path, str, bool, str]] = []
                 record_written = False
                 try:
                     with _file_lock(self.log_path.with_suffix(".lock")):
@@ -325,25 +325,35 @@ class Reviews:
                         for dest, original, updated in targets:
                             existed = dest.exists()
                             _replace(dest, updated)
-                            written.append((dest, original, existed))
+                            written.append((dest, original, existed, updated))
                         record |= {"status": APPROVED, "decided": _now(), "reviewer": reviewer}
                         self._write(record)
                         record_written = True
                         self._log("approved and applied", record, by=reviewer, signing_key=private_key)
                 except Exception as error:
-                    for dest, original, existed in reversed(written):
+                    rollback_conflicts: list[Path] = []
+                    for dest, original, existed, updated in reversed(written):
                         try:
+                            current = dest.read_bytes() if dest.exists() else None
+                            if current != updated.encode("utf-8"):
+                                rollback_conflicts.append(dest)
+                                continue
                             if existed:
                                 _replace(dest, original)
                             else:
                                 dest.unlink(missing_ok=True)
                         except OSError:
-                            pass
+                            rollback_conflicts.append(dest)
                     if record_written:
                         try:
                             self._write(original_record)
                         except OSError:
                             pass
+                    if rollback_conflicts:
+                        paths = ", ".join(str(path) for path in rollback_conflicts)
+                        raise ReviewError(
+                            f"pqshift could not safely roll back changes to {paths}; newer file content was kept."
+                        ) from error
                     if isinstance(error, OSError):
                         raise ReviewError(f"pqshift cannot write the changes. {error.strerror or error}.") from None
                     raise

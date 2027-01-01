@@ -427,6 +427,13 @@ def test_migration_checks_block_keyword_open_and_sys_modules_and_allow_var_round
     assert var_roundtrip != GOOD_MIGRATION_SCRIPT
     assert migrate.check_script_contract(var_roundtrip).passed
 
+    input_only = GOOD_MIGRATION_SCRIPT.replace(
+        'if vault.reveal(new_record) != plain:\n            raise ValueError("Round-trip verification failed before writing")',
+        'if plain == "":\n            raise ValueError("Round-trip verification failed before writing")',
+    )
+    assert input_only != GOOD_MIGRATION_SCRIPT
+    assert not migrate.check_script_contract(input_only).passed
+
 
 def test_cli_approve_migration_reports_state_dir_path(tmp_path, monkeypatch, capsys):
     import io
@@ -483,7 +490,9 @@ def run(inp: Path, out: Path | None, apply: bool):
         except (ValueError, KeyError):
             counts["tampered"] += 1
             continue
-        new_rec = signer.sign(rec)
+        new_rec = signer.seal(rec)
+        if signer.decrypt(new_rec) != rec:
+            raise ValueError("round-trip failed")
         if not signer.verify(new_rec):
             raise ValueError("verify failed")
         counts["migrated"] += 1

@@ -239,14 +239,19 @@ DOTNET_STEP = "Use .NET 10 or newer. The system must be Windows 11 or Linux with
 
 def _node_clause(clause: str) -> str:
     """Evaluate one npm semver comparator set (e.g., '^20.0.0', '>=22 <24', '>=24 <24.5')."""
-    if re.search(r"\b(?:22)\.(?:x|\*)\b|^[*x]$", clause.strip(), re.I):
+    if re.search(r"\bv?\d+(?:\.\d+)*\s+-\s+v?\d+(?:\.\d+)*\b", clause):
+        return CHECK
+    if re.fullmatch(r"v?(?:22|24)\.(?:x|\*)|[*x]", clause.strip(), re.I):
+        return CHECK
+    if re.fullmatch(r"v?(?:22|24)", clause.strip()):
         return CHECK
     comparators = re.findall(r"(<=?|>=?|~|\^|=)?\s*v?(\d+(?:\.[0-9]+)*)", clause)
     if not comparators:
         return CHECK
-    lower_verdict = None
+    lower_bound = None
     upper_old = False
     upper_spans_23_or_24 = False
+    upper_reaches_safe_floor = False
     has_bounded_upper = False
     for op, raw in comparators:
         ver = _version(raw)
@@ -262,13 +267,18 @@ def _node_clause(clause: str) -> str:
                 return OK if minor >= 5 else CHECK
             return OK
         if op == "~":
+            if len(ver) == 1 and ver[0] in (22, 24):
+                return CHECK
             return _node(ver if len(ver) > 1 else (ver[0], 0))
         if op in ("<", "<="):
             has_bounded_upper = True
-            maj = ver[0]
-            minor = ver[1] if len(ver) > 1 else (0 if op == "<" else 999999)
-            if (maj, minor) < (22, 20) or (op == "<" and (maj, minor) <= (22, 20)):
+            normalized = (*ver[:3], *(0 for _ in range(3 - len(ver[:3]))))
+            maj, minor = normalized[:2]
+            safe_floor = (22, 20, 0)
+            if normalized < safe_floor or (op == "<" and normalized == safe_floor):
                 return OLD
+            if normalized > safe_floor or (op == "<=" and normalized == safe_floor):
+                upper_reaches_safe_floor = True
             if maj == 24 and ((op == "<" and minor <= 5) or (op == "<=" and minor < 5)):
                 upper_old = True
                 upper_spans_23_or_24 = True
@@ -283,8 +293,18 @@ def _node_clause(clause: str) -> str:
             v = _node(ver)
             if op == ">" and ver[0] < 25:
                 v = CHECK
-            lower_verdict = v
+            normalized = (*ver[:3], *(0 for _ in range(3 - len(ver[:3]))))
+            candidate = (normalized, op == ">")
+            if lower_bound is None or candidate > lower_bound:
+                lower_bound = candidate
+    lower_verdict = None
+    if lower_bound is not None:
+        lower_verdict = _node(lower_bound[0])
+        if lower_bound[1] and lower_verdict == OLD:
+            lower_verdict = CHECK
     if upper_old and lower_verdict == OLD:
+        if lower_bound and lower_bound[0] < (22, 20, 0) and upper_reaches_safe_floor:
+            return CHECK
         return OLD
     if has_bounded_upper and upper_old and any(_version(raw)[0] >= 24 for op, raw in comparators if op not in ("<", "<=")):
         return OLD

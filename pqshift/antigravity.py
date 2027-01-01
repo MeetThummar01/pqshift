@@ -870,8 +870,6 @@ class LoginSession:
             popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen([cmd, *args], **popen_kwargs)
-        except TimeoutError:
-            raise
         except OSError as error:
             with _sessions_lock:
                 _active_sessions.discard(self)
@@ -1142,8 +1140,6 @@ def login(
                 res = subprocess.run([cmd2, *args2], env=_clean_env(), timeout=LOGIN_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise AIError("The Google sign-in did not complete in 5 minutes.") from None
-        except TimeoutError:
-            raise
         except OSError as error:
             raise AIError(f"Antigravity did not start. {error}") from error
         if res.returncode != 0:

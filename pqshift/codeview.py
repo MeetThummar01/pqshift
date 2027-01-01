@@ -210,6 +210,21 @@ def legacy_only_import(tree: ast.AST, line: int) -> bool:
     """True if classical bindings imported on `line` are only referenced inside _legacy_* code (or type hints)."""
     pqc_imports = {"mlkem", "mldsa", "MLKEM768PrivateKey", "MLKEM768PublicKey", "MLKEM1024PrivateKey", "MLKEM1024PublicKey", "MLDSA65PrivateKey", "MLDSA65PublicKey", "MLDSA87PrivateKey", "MLDSA87PublicKey"}
     bound: set[str] = set()
+    exported: set[str] = set()
+    for node in getattr(tree, "body", []):
+        value = None
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "__all__" for target in node.targets
+        ):
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "__all__":
+            value = node.value
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            exported.update(
+                item.value
+                for item in value.elts
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            )
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)) and node.lineno <= line <= (node.end_lineno or node.lineno):
             mod = node.module if isinstance(node, ast.ImportFrom) else ""
@@ -222,7 +237,7 @@ def legacy_only_import(tree: ast.AST, line: int) -> bool:
     if not bound:
         return False
     used_legacy = False
-    used_live = False
+    used_live = bool(bound & exported)
 
     def visit(node: ast.AST, in_legacy: bool, in_annotation: bool) -> None:
         nonlocal used_legacy, used_live

@@ -1,3 +1,5 @@
+import ast
+
 import pytest
 
 from pqshift import checks
@@ -128,6 +130,35 @@ class PaymentSigner:
     assert not result.passed
     assert "never used" in result.detail
     assert "never calls sign or verify" in result.detail
+
+
+def test_key_use_lookup_stops_at_shadowing_function_bindings():
+    source = """\
+from cryptography.hazmat.primitives.asymmetric import mlkem
+key = mlkem.MLKEM768PrivateKey.generate()
+
+def seal(key):
+    return key.public_key().encapsulate()
+"""
+    analyzer = checks._PqcUsageAnalyzer(ast.parse(source))
+    analyzer.analyze()
+    assert analyzer.unused_keys_for("ML-KEM-768") == [2]
+
+    assigned = source.replace(
+        "def seal(key):\n    return key.public_key().encapsulate()",
+        "def seal():\n    key = None\n    return key.public_key().encapsulate()",
+    )
+    analyzer = checks._PqcUsageAnalyzer(ast.parse(assigned))
+    analyzer.analyze()
+    assert analyzer.unused_keys_for("ML-KEM-768") == [2]
+
+    closure = source.replace(
+        "def seal(key):\n    return key.public_key().encapsulate()",
+        "def seal():\n    def nested():\n        return key.public_key().encapsulate()\n    return nested()",
+    )
+    analyzer = checks._PqcUsageAnalyzer(ast.parse(closure))
+    analyzer.analyze()
+    assert analyzer.unused_keys_for("ML-KEM-768") == []
 
 
 def test_fake_encryption_draft_with_unused_mlkem_key_is_rejected(project):
